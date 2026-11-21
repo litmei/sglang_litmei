@@ -31,7 +31,14 @@ from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
 from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.server_args import get_global_server_args
-from sglang.srt.utils import add_prefix, get_bool_env_var, is_cuda, is_hip, is_npu
+from sglang.srt.utils import (
+    add_prefix,
+    get_bool_env_var,
+    is_cpu_920f,
+    is_cuda,
+    is_hip,
+    is_npu,
+)
 
 Qwen3Config = None
 
@@ -367,6 +374,14 @@ class Qwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, **norm_kwargs
         )
+
+        if is_cpu_920f():
+            # LayerCommunicator only folds RMSNorm into the int8 quantized
+            # tuple for DeepSeek-style models. Qwen3 dense keeps bf16
+            # activations (its attention consumes a plain tensor), so mark
+            # the norms as Qwen-family to take the plain fused-add path.
+            self.input_layernorm._kunpeng_qwen = True
+            self.post_attention_layernorm._kunpeng_qwen = True
 
         self.layer_scatter_modes = LayerScatterModes.init_new(
             layer_id=layer_id,

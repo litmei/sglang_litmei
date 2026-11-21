@@ -184,6 +184,19 @@ def create_kunpeng_backend(runner):
     if getattr(runner.model, "_kunpeng_explicit_graph", False):
         from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_hybrid_backend import KunpengGQABackend
         return KunpengGQABackend()
+    if not runner.use_mla_backend:
+        # KunpengCpuBackend implements MLA only (qk_nope/qk_rope + KV LoRA).
+        # Dense GQA models such as Qwen3 need the generic torch backend.
+        logger.warning(
+            "kunpeng_cpu attention backend only implements MLA; %s is a "
+            "non-MLA model, falling back to torch_native.",
+            runner.model_config.hf_config.architectures,
+        )
+        from sglang.srt.layers.attention.torch_native_backend import (
+            TorchNativeAttnBackend,
+        )
+
+        return TorchNativeAttnBackend(runner)
     from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_cpu_backend import KunpengCpuBackend
 
     return KunpengCpuBackend(runner)

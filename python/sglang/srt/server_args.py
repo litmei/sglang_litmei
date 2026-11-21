@@ -1177,6 +1177,14 @@ class ServerArgs:
             if self.attention_backend is None:
                 self.attention_backend = "intel_amx"
             self.sampling_backend = "pytorch"
+            if is_cpu_920f() and self.dtype in ("auto", "float16", "half"):
+                # Kunpeng CPU kernels (RMSNorm, attention, ...) are bf16-only.
+                logger.warning(
+                    "Kunpeng 920F CPU kernels require bfloat16; overriding "
+                    "--dtype=%s to bfloat16.",
+                    self.dtype,
+                )
+                self.dtype = "bfloat16"
 
     def _handle_npu_backends(self):
         if self.device == "npu":

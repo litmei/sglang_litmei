@@ -28,7 +28,7 @@ from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
 )
-from sglang.srt.utils import cpu_has_amx_support
+from sglang.srt.utils import cpu_has_amx_support, set_weight_attrs
 
 from .gptq import GPTQConfig, GPTQLinearMethod, unpack_from_int32
 
@@ -209,6 +209,33 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
     dequantized once into a regular ``weight`` in ``params_dtype``.  Forward
     uses a plain matmul, so no exllama/Marlin/AMX kernel is required.
     """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+        # The fused linear weight loaders read ``param.pack_factor`` while the
+        # packed parameter classes only expose ``packed_factor``. Mirror the
+        # NPU GPTQ method so QKV/merged column loading can divide the shards.
+        set_weight_attrs(layer.qzeros, {"pack_factor": self.quant_config.pack_factor})
+        set_weight_attrs(layer.qweight, {"pack_factor": self.quant_config.pack_factor})
+        # g_idx has no output_dim and is identical across TP shards.
+        set_weight_attrs(layer.g_idx, {"ignore_warning": True})
 
     def _dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
         bits = self.quant_config.weight_bits
