@@ -531,6 +531,20 @@ class Qwen3ForCausalLM(nn.Module):
                 # back to torch_native for this dense GQA model.
                 self._kunpeng_dense_gqa = True
 
+                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.linear import (
+                    declare_projection,
+                )
+
+                for name, module in self.model.named_modules():
+                    if name.endswith("qkv_proj"):
+                        declare_projection(module, "gqa.qkv")
+                    elif name.endswith("o_proj"):
+                        declare_projection(module, "gqa.out")
+                    elif name.endswith("gate_up_proj"):
+                        declare_projection(module, "gqa.gate_up")
+                    elif name.endswith("down_proj"):
+                        declare_projection(module, "gqa.down")
+
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()
 
