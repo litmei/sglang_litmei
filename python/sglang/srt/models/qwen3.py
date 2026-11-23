@@ -516,6 +516,12 @@ class Qwen3ForCausalLM(nn.Module):
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
 
+        if is_cpu_920f():
+            # The generic 920F packed-bf16 lm_head kernel produces incorrect
+            # logits for dense Qwen3; use the plain bf16 matmul path instead.
+            # Logits must stay bf16 because argmax_kunpeng requires bf16.
+            self.lm_head._cpu_lm_head_bypass_packed = True
+
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()
 
