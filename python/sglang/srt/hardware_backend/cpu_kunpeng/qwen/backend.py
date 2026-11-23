@@ -525,15 +525,17 @@ class QwenAttention:
         if loc is not None and loc.numel() > tokens:
             _note_draft_extend_clip(tokens, loc, fb.extend_seq_lens)
             loc = loc[:tokens]
+        dim = layer.qk_head_dim
+        kv_width = layer.tp_k_head_num * dim
         kb = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
         vb = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
-                kb.view(-1, 256), loc, k.reshape(-1, 256).contiguous(),
+                kb.view(-1, kv_width), loc, k.reshape(-1, kv_width).contiguous(),
                 profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
             )
             ops.set_kv_buffer_kunpeng(
-                vb.view(-1, 256), loc, v.reshape(-1, 256).contiguous(),
+                vb.view(-1, kv_width), loc, v.reshape(-1, kv_width).contiguous(),
                 profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
             )
         # The provider precomputes the ragged mapping; the ordinary eager path
@@ -542,7 +544,7 @@ class QwenAttention:
         requests, lengths = (
             draft_extend_ragged(fb) if ragged is None else ragged
         )
-        query = q.reshape(-1, layer.tp_q_head_num, 256).contiguous()
+        query = q.reshape(-1, layer.tp_q_head_num, dim).contiguous()
         output = rowwise_gqa(
             query,
             kb,
@@ -552,18 +554,20 @@ class QwenAttention:
             lengths,
             float(layer.scaling),
         )
-        return output.reshape(-1, layer.tp_q_head_num * 256)
+        return output.reshape(-1, layer.tp_q_head_num * dim)
 
     def forward_verify(self, q, k, v, layer, fb, save_kv_cache=True):
+        dim = layer.qk_head_dim
+        kv_width = layer.tp_k_head_num * dim
         kb = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
         vb = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
-                kb.view(-1, 256), fb.out_cache_loc, contiguous(k.reshape(-1, 256)),
+                kb.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
                 profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
             )
             ops.set_kv_buffer_kunpeng(
-                vb.view(-1, 256), fb.out_cache_loc, contiguous(v.reshape(-1, 256)),
+                vb.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
                 profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
             )
         steps = fb.spec_info.draft_token_num
@@ -578,7 +582,7 @@ class QwenAttention:
                 )[None, :]
             ).reshape(-1)
             requests = fb.req_pool_indices.repeat_interleave(steps)
-        query = contiguous(q.reshape(-1, layer.tp_q_head_num, 256))
+        query = contiguous(q.reshape(-1, layer.tp_q_head_num, dim))
         output = rowwise_gqa(
             query,
             kb,
@@ -588,23 +592,25 @@ class QwenAttention:
             lengths,
             float(layer.scaling),
         )
-        return output.reshape(-1, layer.tp_q_head_num * 256)
+        return output.reshape(-1, layer.tp_q_head_num * dim)
 
     def forward_decode(self, q, k, v, layer, fb, save_kv_cache=True):
         # Reject unsupported geometry before the first persistent KV write.
         get_capabilities().require_decode(fb.batch_size, fb.input_ids.numel())
+        dim = layer.qk_head_dim
+        kv_width = layer.tp_k_head_num * dim
         kb = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
         vb = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
-                kb.view(-1, 256), fb.out_cache_loc, contiguous(k.reshape(-1, 256)),
+                kb.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
                 profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
             )
             ops.set_kv_buffer_kunpeng(
-                vb.view(-1, 256), fb.out_cache_loc, contiguous(v.reshape(-1, 256)),
+                vb.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
                 profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
             )
-        query = contiguous(q.reshape(-1, layer.tp_q_head_num, 256))
+        query = contiguous(q.reshape(-1, layer.tp_q_head_num, dim))
         output = rowwise_gqa(
             query,
             kb,
@@ -614,7 +620,7 @@ class QwenAttention:
             fb.seq_lens,
             float(layer.scaling),
         )
-        return output.reshape(-1, layer.tp_q_head_num * 256)
+        return output.reshape(-1, layer.tp_q_head_num * dim)
 
 
 def compact_weight_loaders(module):

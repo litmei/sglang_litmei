@@ -522,6 +522,15 @@ class Qwen3ForCausalLM(nn.Module):
             # Logits must stay bf16 because argmax_kunpeng requires bf16.
             self.lm_head._cpu_lm_head_bypass_packed = True
 
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen import (
+                enabled as kunpeng_qwen_enabled,
+            )
+
+            if kunpeng_qwen_enabled():
+                # Enter the Kunpeng CPU attention backend instead of falling
+                # back to torch_native for this dense GQA model.
+                self._kunpeng_dense_gqa = True
+
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()
 

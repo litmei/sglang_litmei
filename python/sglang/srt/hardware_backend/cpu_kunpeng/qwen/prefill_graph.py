@@ -25,9 +25,7 @@ def enabled():
     return os.environ.get("SGLANG_KUNPENG_ENABLE_PREFILL_GRAPH", "0") == "1"
 
 
-def unsupported_reason(fb):
-    if not enabled():
-        return "prefill_graph_disabled"
+def _metadata_reason(fb):
     if fb.forward_mode.name != "EXTEND":
         return "prefill_regular_extend_only"
     if not tokens_supported(fb.input_ids.numel()):
@@ -36,20 +34,6 @@ def unsupported_reason(fb):
         return "prefill_invalid_request_count"
     if fb.contains_image_inputs():
         return "image_inputs"
-    # The provider checks the mask before capture. Calling any() while capturing
-    # would create an unregistered scalar tensor in the boxed ATen bridge.
-    if getattr(fb, "mamba_checkpoint_offsets", None) is not None and getattr(
-        fb, "kunpeng_checkpoint_plan", None
-    ) is None:
-        return "mamba_state_tracking"
-    if (
-        fb.mamba_track_mask is not None
-        and not is_capturing()
-        and bool(fb.mamba_track_mask.any())
-    ):
-        return "mamba_state_tracking"
-    if fb.return_logprob:
-        return "return_logprob"
     for name in (
         "extend_seq_lens",
         "extend_prefix_lens",
@@ -67,6 +51,29 @@ def unsupported_reason(fb):
             or not value.is_contiguous()
         ):
             return "prefill_metadata_" + name
+    return None
+
+
+def unsupported_reason(fb):
+    if not enabled():
+        return "prefill_graph_disabled"
+    reason = _metadata_reason(fb)
+    if reason is not None:
+        return reason
+    # The provider checks the mask before capture. Calling any() while capturing
+    # would create an unregistered scalar tensor in the boxed ATen bridge.
+    if getattr(fb, "mamba_checkpoint_offsets", None) is not None and getattr(
+        fb, "kunpeng_checkpoint_plan", None
+    ) is None:
+        return "mamba_state_tracking"
+    if (
+        fb.mamba_track_mask is not None
+        and not is_capturing()
+        and bool(fb.mamba_track_mask.any())
+    ):
+        return "mamba_state_tracking"
+    if fb.return_logprob:
+        return "return_logprob"
     if (
         os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_BACKEND") != "kutacc"
         or os.environ.get("SGLANG_KUNPENG_QWEN_SHARED_PREFILL_KV") != "1"
@@ -411,13 +418,13 @@ def validate_extend_metadata(qsl, indices, slots):
     ops.qwen_validate_extend_metadata(qsl, indices, slots)
 
 
-def resources():
+def resources(heads=2, dim=256):
     from .prefill import _shared_flash_workspace
 
     maximum = int(os.environ["SGLANG_KUNPENG_MAX_SEQ_LEN"])
     chunk = int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096"))
     assert chunk >= get_capabilities().prefill_max_tokens
-    return _shared_flash_workspace(maximum, chunk, 2, 256)
+    return _shared_flash_workspace(maximum, chunk, heads, dim)
 
 
 def _conv_window_view_supported(windows):
@@ -496,20 +503,27 @@ def conv_segmented(x, weight, bias, activation, state, has_initial_state, indice
     return output
 
 
-def forward_attention(q, k, v, layer, fb, save_kv_cache):
+def forward_attention(q, k, v, layer, fb, save_kv_cache, eager=False):
     from .backend import contiguous
-    # Mamba state tracking is handled by the GDN layers; it does not constrain
-    # the full-attention prefill kernel, which is the only eager implementation
-    # for the explicit Qwen backend.
-    reason = unsupported_reason(fb)
-    assert reason is None or reason == "mamba_state_tracking", reason
     register()
+    if eager:
+        # Dense GQA backends run this kernel without the prefill graph. Only the
+        # metadata/shape contract matters; the graph-only env gates do not.
+        reason = _metadata_reason(fb)
+        assert reason is None, reason
+    else:
+        # Mamba state tracking is handled by the GDN layers; it does not
+        # constrain the full-attention prefill kernel, which is the only eager
+        # implementation for the explicit Qwen backend.
+        reason = unsupported_reason(fb)
+        assert reason is None or reason == "mamba_state_tracking", reason
     heads, dim = layer.tp_q_head_num, layer.qk_head_dim
-    assert heads == 2 and dim == layer.v_head_dim == 256
+    kv_heads = layer.tp_k_head_num
+    assert heads > 0 and dim > 0 and kv_heads > 0 and heads % kv_heads == 0
     assert not layer.is_cross_attention
     keys = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
     values = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
-    qbuf, packed_k, packed_v, outbuf, scratch = resources()
+    qbuf, packed_k, packed_v, outbuf, scratch = resources(heads, dim)
     # Validate the entire batch before either KV store. The shared node below
     # only reads KV and serially reuses the existing packed workspace.
     ops.qwen_validate_prefill_kv(
@@ -519,12 +533,13 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
         bool(save_kv_cache),
     )
     if save_kv_cache:
+        kv_width = kv_heads * dim
         ops.set_kv_buffer_kunpeng(
-            keys.view(-1, dim), fb.out_cache_loc, contiguous(k.reshape(-1, dim)),
+            keys.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
             profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
         )
         ops.set_kv_buffer_kunpeng(
-            values.view(-1, dim), fb.out_cache_loc, contiguous(v.reshape(-1, dim)),
+            values.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
             profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
         )
     query = contiguous(q.reshape(-1, heads, dim))

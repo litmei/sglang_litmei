@@ -1,9 +1,12 @@
 """Explicit prefill primitives, with one backend-owned shared Attention workspace."""
+import logging
 import os
 from functools import lru_cache
 import torch
 from sglang.srt.graph import ops
 from sglang.srt.utils.common import is_kunpeng_extend_pad
+
+logger = logging.getLogger(__name__)
 
 
 def conv_prefill(x, weight, bias, activation, state, initial, indices, qsl, seq_lens_cpu):
@@ -28,7 +31,7 @@ def gating(A_log, a, b, dt_bias, beta=1., threshold=20.):
     value = ops.tensor_softplus(value, float(beta), float(threshold))
     return ops.tensor_binary(left, value, 1).unsqueeze(0), ops.tensor_unary(b, 4).unsqueeze(0)
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def _shared_flash_workspace(max_length, chunk, heads, dim):
     br, bc = torch.ops.sgl_kernel.get_flash_attention_block_kunpeng()
     threads = torch.ops.sgl_kernel.get_flash_attention_thread_num()
@@ -41,7 +44,18 @@ def _shared_flash_workspace(max_length, chunk, heads, dim):
     use_hbm = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM", "0") == "1"
     if use_hbm:
         from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import KunpengHBWPool
-        pool = KunpengHBWPool.get_instance()
+        try:
+            pool = KunpengHBWPool.get_instance()
+        except ValueError:
+            # The Qwen3.5 runtime creates this pool from its graph runner. A
+            # dense-GQA run without SGLANG_ENABLE_HBW_POOL has no pool yet, so
+            # keep the kernel usable from ordinary DDR memory.
+            logger.warning(
+                "Prefill workspace HBM requested but the Kunpeng HBW pool is "
+                "not initialized; falling back to DDR."
+            )
+            use_hbm = False
+    if use_hbm:
         allocate = lambda shape, dtype: pool.alloc(shape, dtype, auto_free=True)
     else:
         allocate = lambda shape, dtype: torch.empty(shape, dtype=dtype)
