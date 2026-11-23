@@ -104,6 +104,9 @@ class QwenHybridGraphProvider:
     def supports(self, fb, kwargs):
         return self.unsupported_reason(fb, kwargs) is None
 
+    def prefill_resources(self):
+        return prefill_graph.resources()
+
     def bind(self, runner, fb, kwargs):
         from sglang.srt.graph.collect_weights import collect_model_weights
 
@@ -259,7 +262,7 @@ class QwenHybridGraphProvider:
             prefill_graph.register()
             for name, tensor in zip(
                 ("q", "packed_k", "packed_v", "out", "scratch"),
-                prefill_graph.resources(),
+                self.prefill_resources(),
             ):
                 persistent("prefill.shared." + name, tensor)
         persistent("request_table", runner.req_to_token_pool.req_to_token)
@@ -324,9 +327,10 @@ class QwenHybridGraphProvider:
                         f"budget={vision_budget}",
                         flush=True,
                     )
-        for shm_width, tensor in sorted(communicator.shm_tensors.items()):
-            persistent(f"collective.shm.{shm_width}", tensor)
-        persistent("collective.dummy", communicator.dummy_tensor)
+        if communicator is not None:
+            for shm_width, tensor in sorted(communicator.shm_tensors.items()):
+                persistent(f"collective.shm.{shm_width}", tensor)
+            persistent("collective.dummy", communicator.dummy_tensor)
         return GraphBindings(
             inputs,
             fixed,

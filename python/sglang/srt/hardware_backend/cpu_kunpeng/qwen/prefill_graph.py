@@ -25,7 +25,7 @@ def enabled():
     return os.environ.get("SGLANG_KUNPENG_ENABLE_PREFILL_GRAPH", "0") == "1"
 
 
-def _metadata_reason(fb):
+def metadata_reason(fb):
     if fb.forward_mode.name != "EXTEND":
         return "prefill_regular_extend_only"
     if not tokens_supported(fb.input_ids.numel()):
@@ -57,7 +57,7 @@ def _metadata_reason(fb):
 def unsupported_reason(fb):
     if not enabled():
         return "prefill_graph_disabled"
-    reason = _metadata_reason(fb)
+    reason = metadata_reason(fb)
     if reason is not None:
         return reason
     # The provider checks the mask before capture. Calling any() while capturing
@@ -509,7 +509,7 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache, eager=False):
     if eager:
         # Dense GQA backends run this kernel without the prefill graph. Only the
         # metadata/shape contract matters; the graph-only env gates do not.
-        reason = _metadata_reason(fb)
+        reason = metadata_reason(fb)
         assert reason is None, reason
     else:
         # Mamba state tracking is handled by the GDN layers; it does not
