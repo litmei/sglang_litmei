@@ -46,7 +46,7 @@ def register_rows():
             raise ValueError(f"GQA query rows must be in 1..{NATIVE_DECODE_MAX_TOKENS}")
         return [
             (tuple(q.shape), q.dtype),
-            ((min(q.shape[0], 32) * q.shape[1] * (t.shape[1] + 256),), torch.float32),
+            ((min(q.shape[0], 32) * q.shape[1] * (t.shape[1] + q.shape[2]),), torch.float32),
         ]
 
     register_op("qwen_gqa_rows", shape)

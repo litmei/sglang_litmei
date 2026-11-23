@@ -27,6 +27,9 @@ extern "C" int qwen36_gqa_decode_bf16_parallel_with_workspace(const uint16_t *, 
                                                               uint16_t *, float *, int64_t, int64_t,
                                                               int64_t, int64_t, float, float *,
                                                               int64_t);
+extern "C" int qwen36_gqa_decode_dense_bf16_with_workspace(
+    const uint16_t *, const uint16_t *, const uint16_t *, const int32_t *, uint16_t *, float *,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float *, int64_t);
 
 extern "C" int qwen36_gqa_decode_batch_with_workspace(
     const uint16_t *q, const uint16_t *k, const uint16_t *v, const int32_t *table,
@@ -114,13 +117,15 @@ extern "C" void qwen_graph_gqa_rows_dispatch(std::vector<at::Tensor> &t,
     TORCH_CHECK(t[0].dim() == 3 && t[1].dim() == 3 && t[2].sizes() == t[1].sizes() &&
                     t[3].dim() == 2,
                 "GQA rows ranks");
-    auto b = t[0].size(0), h = t[0].size(1), cap = t[3].size(1);
+    auto b = t[0].size(0), h = t[0].size(1), dim = t[0].size(2), cap = t[3].size(1);
+    const auto kv_heads = t[1].size(1);
+    const bool dense = !(h == 2 || h == 6) || dim != 256 || kv_heads != 1;
     const auto scratch_rows = std::min<int64_t>(b, 32);
-    TORCH_CHECK(b >= 1 && b <= qwen_graph_limits::decode_tokens && (h == 2 || h == 6) && t[0].size(2) == 256 &&
-                    t[1].size(1) == 1 && t[1].size(2) == 256 && t[4].numel() == b &&
-                    t[5].numel() == b && t[6].sizes() == t[0].sizes() && cap > 0 &&
-                    t[1].size(0) > 0 && t[3].size(0) > 0 && t[7].dim() == 1 &&
-                    t[7].numel() >= scratch_rows * h * (cap + 256),
+    TORCH_CHECK(b >= 1 && b <= qwen_graph_limits::decode_tokens && h > 0 && dim > 0 &&
+                    dim % 64 == 0 && kv_heads > 0 && h % kv_heads == 0 && t[1].size(2) == dim &&
+                    t[4].numel() == b && t[5].numel() == b && t[6].sizes() == t[0].sizes() &&
+                    cap > 0 && t[1].size(0) > 0 && t[3].size(0) > 0 && t[7].dim() == 1 &&
+                    t[7].numel() >= scratch_rows * h * (cap + dim),
                 "GQA rows shapes");
     const uintptr_t scratch_begin = reinterpret_cast<uintptr_t>(t[7].data_ptr());
     const uintptr_t scratch_end = scratch_begin + t[7].numel() * t[7].element_size();
@@ -172,7 +177,21 @@ extern "C" void qwen_graph_gqa_rows_dispatch(std::vector<at::Tensor> &t,
             use_long_pv = minimum >= 384 && maximum >= 16384;
         }
         int rc;
-        if (use_long_pv) {
+        if (dense) {
+            // Shape-generic kernel: one call per row, reusing the chunked
+            // scheduler and the same scratch layout as the eager decode op.
+            rc = 0;
+            for (int64_t inner = 0; inner < chunk && rc == 0; ++inner) {
+                const auto r = row + inner;
+                rc = qwen36_gqa_decode_dense_bf16_with_workspace(
+                    bf(t[0]) + r * h * dim, bf(t[1]), bf(t[2]),
+                    t[3].data_ptr<int32_t>() + int64_t(req[r]) * cap,
+                    reinterpret_cast<uint16_t *>(t[6].data_ptr()) + r * h * dim,
+                    t[7].data_ptr<float>() + (parallel ? r * h * cap : 0), len[r],
+                    t[1].size(0), h, kv_heads, dim, t[1].stride(0), scale,
+                    pv + (parallel ? r * h * dim : 0), h * dim);
+            }
+        } else if (use_long_pv) {
             rc = qwen36_gqa_decode_rows_long_pv_with_workspace(
                 bf(t[0]) + row * h * 256, bf(t[1]), bf(t[2]), t[3].data_ptr<int32_t>(), req + row,
                 len + row, reinterpret_cast<uint16_t *>(t[6].data_ptr()) + row * h * 256,
