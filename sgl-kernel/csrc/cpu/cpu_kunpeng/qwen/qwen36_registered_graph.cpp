@@ -45,7 +45,7 @@ extern "C" int qwen36_attention_qknorm_rope_bf16(const uint16_t *, const uint16_
 extern "C" int qwen36_attention_qknorm_rope_dense_bf16(
     const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *,
     const int64_t *, uint16_t *, uint16_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
-    int64_t, float, int64_t);
+    int64_t, int64_t, int64_t, float, int64_t);
 
 static void check(const at::Tensor &t, at::ScalarType dtype) {
     TORCH_CHECK(t.device().is_cpu() && t.scalar_type() == dtype && t.is_contiguous(),
@@ -106,7 +106,11 @@ extern "C" void qwen_graph_rope_dispatch(std::vector<at::Tensor> &t,
 extern "C" void qwen_graph_qknorm_rope_dense_dispatch(std::vector<at::Tensor> &t,
                                                       const std::vector<ScalarArg> &s) {
     TORCH_CHECK(t.size() == 8 && s.size() == 6, "Dense QKNorm RoPE graph ABI");
-    for (int i : {0, 1, 2, 3, 4, 6, 7})
+    for (int i : {0, 1})
+        TORCH_CHECK(t[i].device().is_cpu() && t[i].scalar_type() == at::kBFloat16 &&
+                        t[i].dim() == 2 && t[i].stride(1) == 1,
+                    "Dense QKNorm RoPE requires a 2D BF16 q/k view with unit head stride");
+    for (int i : {2, 3, 4, 6, 7})
         check(t[i], at::kBFloat16);
     check(t[5], at::kLong);
     const auto rows = t[0].size(0);
@@ -126,8 +130,8 @@ extern "C" void qwen_graph_qknorm_rope_dense_dispatch(std::vector<at::Tensor> &t
                     "Dense RoPE position out of range");
     auto rc = qwen36_attention_qknorm_rope_dense_bf16(
         bf(t[0]), bf(t[1]), bf(t[2]), bf(t[3]), bf(t[4]), pos, bf_out(t[6]), bf_out(t[7]),
-        rows, t[4].size(0), query_heads, key_heads, head_dim, rotary_dim,
-        static_cast<float>(std::get<double>(s[4])), std::get<int64_t>(s[5]));
+        rows, t[4].size(0), t[0].stride(0), t[1].stride(0), query_heads, key_heads, head_dim,
+        rotary_dim, static_cast<float>(std::get<double>(s[4])), std::get<int64_t>(s[5]));
     TORCH_CHECK(rc == 0, "Dense QKNorm RoPE kernel error ", rc);
 }
 

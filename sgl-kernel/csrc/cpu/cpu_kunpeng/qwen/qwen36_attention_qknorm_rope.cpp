@@ -51,6 +51,34 @@ int run_qknorm(uint16_t *query, uint16_t *key, const uint16_t *query_weight,
     return 0;
 }
 
+// Per-head RMSNorm that reads rows with an arbitrary row stride, so callers can
+// feed a q/k view split out of the fused QKV tensor without an extra copy.
+inline void rmsnorm_strided(const uint16_t *x, const uint16_t *weight, uint16_t *out,
+                            int64_t rows, int64_t row_stride, int64_t heads,
+                            int64_t head_dim, float eps) {
+    const float inv_dim = 1.0f / static_cast<float>(head_dim);
+    for (int64_t row = 0; row < rows; ++row) {
+        const uint16_t *src_row = x + row * row_stride;
+        uint16_t *dst_row = out + row * heads * head_dim;
+        for (int64_t head = 0; head < heads; ++head) {
+            const uint16_t *src = src_row + head * head_dim;
+            uint16_t *dst = dst_row + head * head_dim;
+            float sum = 0.0f;
+#pragma clang loop vectorize(enable)
+            for (int64_t i = 0; i < head_dim; ++i) {
+                const float v = bf16_to_float(src[i]);
+                sum += v * v;
+            }
+            const float rstd = 1.0f / std::sqrt(sum * inv_dim + eps);
+#pragma clang loop vectorize(enable)
+            for (int64_t i = 0; i < head_dim; ++i) {
+                dst[i] = float_to_bf16(bf16_to_float(src[i]) * rstd *
+                                       bf16_to_float(weight[i]));
+            }
+        }
+    }
+}
+
 template <bool kEagerRounding>
 inline void rotate_one_head_inplace(uint16_t *__restrict data, const uint16_t *__restrict cos,
                                     const uint16_t *__restrict sin, int64_t half) {
@@ -184,13 +212,20 @@ qwen36_attention_qknorm_rope_dense_bf16(
     const uint16_t *query, const uint16_t *key, const uint16_t *query_weight,
     const uint16_t *key_weight, const uint16_t *cos_sin_cache, const int64_t *positions,
     uint16_t *query_output, uint16_t *key_output, int64_t rows, int64_t cache_rows,
-    int64_t query_heads, int64_t key_heads, int64_t head_dim, int64_t rotary_dim, float eps,
-    int64_t rounding_mode) {
+    int64_t query_row_stride, int64_t key_row_stride, int64_t query_heads, int64_t key_heads,
+    int64_t head_dim, int64_t rotary_dim, float eps, int64_t rounding_mode) {
     if (rounding_mode < 0 || rounding_mode > 1) return 1;
-    const int norm_status = run_qknorm(const_cast<uint16_t *>(query), const_cast<uint16_t *>(key),
-                                       query_weight, key_weight, query_output, key_output, rows,
-                                       query_heads, key_heads, head_dim, eps);
-    if (norm_status != 0) return 10 + norm_status;
+    if (!valid_common(query, key, query_output, key_output, rows) ||
+        query_weight == nullptr || key_weight == nullptr || cos_sin_cache == nullptr ||
+        positions == nullptr || cache_rows <= 0 || query_heads <= 0 || key_heads <= 0 ||
+        head_dim <= 0 || rotary_dim <= 0 || rotary_dim > head_dim || (rotary_dim % 2) != 0 ||
+        query_row_stride < query_heads * head_dim ||
+        key_row_stride < key_heads * head_dim || !std::isfinite(eps) || eps < 0.0f) {
+        return 1;
+    }
+    rmsnorm_strided(query, query_weight, query_output, rows, query_row_stride, query_heads,
+                    head_dim, eps);
+    rmsnorm_strided(key, key_weight, key_output, rows, key_row_stride, key_heads, head_dim, eps);
     if (rounding_mode == 0) {
         const int rope_status = apply_rope_inplace<true>(
             query_output, key_output, cos_sin_cache, positions, rows, cache_rows, query_heads,

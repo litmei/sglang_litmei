@@ -196,8 +196,8 @@ class Qwen3Attention(nn.Module):
             if kw.dtype != torch.bfloat16:
                 kw = kw.to(torch.bfloat16)
             q, k = ops.qwen_qknorm_rope_dense(
-                q.contiguous(),
-                k.contiguous(),
+                q,
+                k,
                 qw,
                 kw,
                 self.registered_graph_rope_cache,

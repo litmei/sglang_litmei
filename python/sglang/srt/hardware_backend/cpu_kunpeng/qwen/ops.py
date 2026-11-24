@@ -74,7 +74,7 @@ def register_primitives():
     dense_rope = rope.qwen36_attention_qknorm_rope_dense_bf16
     dense_rope.argtypes = (
         [ctypes.c_void_p] * 8
-        + [ctypes.c_int64] * 6
+        + [ctypes.c_int64] * 8
         + [ctypes.c_float, ctypes.c_int64]
     )
     dense_rope.restype = ctypes.c_int
@@ -490,11 +490,14 @@ def register_primitives():
         return [(tuple(q.shape), q.dtype), (tuple(k.shape), k.dtype)]
 
     def dense_rope_eager(q, k, qw, kw, cache, pos, q_heads, k_heads, head_dim, rotary_dim, eps, mode):
-        qo, ko = torch.empty_like(q), torch.empty_like(k)
+        qo = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        ko = torch.empty(k.shape, dtype=k.dtype, device=k.device)
         rc = rope.qwen36_attention_qknorm_rope_dense_bf16(
             *(t.data_ptr() for t in (q, k, qw, kw, cache, pos, qo, ko)),
             q.shape[0],
             cache.shape[0],
+            q.stride(0),
+            k.stride(0),
             q_heads,
             k_heads,
             head_dim,
