@@ -153,7 +153,9 @@ class DataParallelController:
             zmq.Context(1 + server_args.dp_size),
             ZmqOffset.DATA_PARALLEL_CONTROLLER,
         )
-        _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+        _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
         _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
         if server_args.node_rank == 0 and _node_rank_in_node == 0:
             if _is_kunpeng_binary_launch and (server_args.tp_rank_in_node % _kunpeng_ranks_per_dp) >= 1:
@@ -340,7 +342,9 @@ class DataParallelController:
                 server_args.tp_size * server_args.pp_size * server_args.gpu_id_step
             )
 
-            _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+            _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
             _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
             if server_args.node_rank == 0 and _node_rank_in_node == 0:
                 if _is_kunpeng_binary_launch and (server_args.tp_rank_in_node % _kunpeng_ranks_per_dp) >= 1:
@@ -396,7 +400,9 @@ class DataParallelController:
             List of worker ports (same on all nodes after broadcast).
         """
         # Determine the endpoint for inter-node communication
-        _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+        _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
         if server_args.dist_init_addr is None:
             na = NetworkAddress(
                 server_args.host or "127.0.0.1",
@@ -409,7 +415,9 @@ class DataParallelController:
             )
         endpoint = na.to_tcp()
 
-        _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+        _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
         _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
         _dp_num_per_node = max(server_args.dp_size * server_args.pp_size // server_args.nnodes, 1)
         if server_args.node_rank == 0 and _node_rank_in_node == 0:
@@ -515,7 +523,9 @@ class DataParallelController:
 
         # Pre-allocate worker ports on node 0 to avoid conflicts
         worker_ports = []
-        _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+        _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
         _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
         if server_args.node_rank == 0 and _node_rank_in_node == 0:
             if _is_kunpeng_binary_launch and (server_args.tp_rank_in_node % _kunpeng_ranks_per_dp) >= 1:
@@ -799,7 +809,9 @@ def run_data_parallel_controller_process(
 
             p = psutil.Process(os.getpid())
             # TODO (kunpeng): hard code here, should use a more elegant way.
-            _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+            _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
             _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
             p.cpu_affinity({58 + 304 * _node_rank_in_node})  # 20
             logger.info(
@@ -836,7 +848,9 @@ def run_data_parallel_controller_process(
                 SCHEDULER_PIDS_ARG: scheduler_pids,
             }
         )
-        _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+        _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
         _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
         if server_args.node_rank == 0 and _node_rank_in_node == 0:
             if _is_kunpeng_binary_launch and (server_args.tp_rank_in_node % _kunpeng_ranks_per_dp) >= 1:

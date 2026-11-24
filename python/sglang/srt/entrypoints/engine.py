@@ -230,7 +230,9 @@ class Engine(EngineScoreMixin, EngineBase):
 
         # Initialize ZMQ sockets
         context = zmq_context_core_binding(zmq.Context(2), ZmqOffset.SGLANG_ENGINE)
-        _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+        _kunpeng_ranks_per_dp = max(
+            1, server_args.tp_size // max(server_args.dp_size, 1)
+        )
         _node_rank_in_node = server_args.tp_rank_in_node // _kunpeng_ranks_per_dp
         if self.server_args.node_rank == 0 and _node_rank_in_node == 0:
             if _is_kunpeng_binary_launch and (server_args.tp_rank_in_node % _kunpeng_ranks_per_dp) >= 1:
@@ -632,7 +634,9 @@ class Engine(EngineScoreMixin, EngineBase):
             # Launch the data parallel controller
             reader, writer = mp.Pipe(duplex=False)
             scheduler_pipe_readers = [reader]
-            _kunpeng_ranks_per_dp = server_args.tp_size // max(server_args.dp_size, 1)
+            _kunpeng_ranks_per_dp = max(
+                1, server_args.tp_size // max(server_args.dp_size, 1)
+            )
             if _is_kunpeng_binary_launch and (server_args.tp_rank_in_node % _kunpeng_ranks_per_dp) >= 1:
                 DataParallelController(server_args, port_args, run_scheduler_process_func)
             else:
@@ -1262,8 +1266,15 @@ def _set_envs_and_config(server_args: ServerArgs):
         )
 
     # Set mp start method
-    if envs.SGLANG_USE_CPU_920F.get():	 
-        mp.set_start_method("fork", force=True) 
+    forced_start_method = os.environ.get("SGLANG_MP_START_METHOD")
+    if forced_start_method:
+        # Escape hatch: the DP controller forks its scheduler children from
+        # worker threads while ZMQ/torch threads run, and a child can inherit a
+        # held C-level lock (logging/import) and hang at its first log line.
+        # spawn gives every scheduler a clean interpreter instead.
+        mp.set_start_method(forced_start_method, force=True)
+    elif envs.SGLANG_USE_CPU_920F.get():
+        mp.set_start_method("fork", force=True)
     else: 
         mp.set_start_method("spawn", force=True)
 
