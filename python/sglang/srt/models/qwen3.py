@@ -553,8 +553,11 @@ class Qwen3ForCausalLM(nn.Module):
         self.capture_aux_hidden_states = False
 
         if is_cpu_920f():
-            # The generic 920F packed-bf16 lm_head kernel produces incorrect
-            # logits for dense Qwen3; use the plain bf16 matmul path instead.
+            # The generic 920F packed-bf16 lm_head branch feeds the *logical*
+            # weight to a kernel that expects a prepacked B operand, so it
+            # produces incorrect logits for dense Qwen3. Keep this flag as the
+            # fallback; KunpengDenseGQABackend installs a packed copy via
+            # lm_head._cpu_lm_head_apply when the HBW pool can hold it.
             # Logits must stay bf16 because argmax_kunpeng requires bf16.
             self.lm_head._cpu_lm_head_bypass_packed = True
 
