@@ -214,6 +214,8 @@ from sglang.srt.utils.patch_torch import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import (
     Kunpeng_PP_Profiler,
+    pp_perf_active,
+    pp_perf_window,
     pp_span,
 )
 from sglang.srt.utils.weight_checker import WeightChecker
@@ -3253,13 +3255,36 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 forward_batch,
             ) as recorder_outputs,
         ):
-            output = self._forward_raw(
-                forward_batch,
-                skip_attn_backend_init,
-                pp_proxy_tensors,
-                reinit_attn_backend,
-                split_forward_count,
+            # One flat window per prefill forward: every span is aggregated by
+            # name across all layers, so the per-layer trees do not explode.
+            # Nested inside an outer PP / decode window instead of being
+            # skipped, so enabling the decode profile does not hide prefill.
+            # DRAFT_EXTEND is decode-side work: inside an open decode window it
+            # must stay in that tree (its graph_run belongs under
+            # spec.draft_extend), so only open a standalone window when no outer
+            # window exists. TARGET_VERIFY is a decode-side step, not prefill.
+            is_draft_extend = forward_batch.forward_mode.is_draft_extend(
+                include_v2=True
             )
+            prefill_window = (
+                pp_perf_window(
+                    "prefill",
+                    tag=f"tp{self.tp_rank}",
+                    flat=True,
+                )
+                if forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+                and not forward_batch.forward_mode.is_target_verify()
+                and not (is_draft_extend and pp_perf_active())
+                else contextlib.nullcontext()
+            )
+            with prefill_window:
+                output = self._forward_raw(
+                    forward_batch,
+                    skip_attn_backend_init,
+                    pp_proxy_tensors,
+                    reinit_attn_backend,
+                    split_forward_count,
+                )
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output,
@@ -3392,12 +3417,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 # Kunpeng decode graph path must pad input_ids to a multiple of
                 # attn_tp_size (same as the eager path below), otherwise the
                 # MoE dispatch kernel reports a batchsize mismatch.
-                forward_batch.prepare_mlp_sync_batch(self)
-            ret = self.graph_runner.replay(
-                forward_batch,
-                skip_attn_backend_init=skip_attn_backend_init,
-                pp_proxy_tensors=pp_proxy_tensors,
-            )
+                with pp_span("model.prepare_mlp_sync"):
+                    forward_batch.prepare_mlp_sync_batch(self)
+            with pp_span("model.replay"):
+                ret = self.graph_runner.replay(
+                    forward_batch,
+                    skip_attn_backend_init=skip_attn_backend_init,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
             if (
                 _is_cpu_920f
                 and forward_batch.global_num_tokens_cpu is not None
@@ -3407,12 +3434,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 # real (unpadded) batch after graph replay.  Only the last PP
                 # rank returns a LogitsProcessorOutput; earlier PP ranks return
                 # PPProxyTensors which post_forward_mlp_sync_batch cannot touch.
-                forward_batch.post_forward_mlp_sync_batch(ret)
+                with pp_span("model.post_mlp_sync"):
+                    forward_batch.post_forward_mlp_sync_batch(ret)
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
         # For MLP sync
         if forward_batch.global_num_tokens_cpu is not None:
-            forward_batch.prepare_mlp_sync_batch(self)
+            with pp_span("model.prepare_mlp_sync"):
+                forward_batch.prepare_mlp_sync_batch(self)
         else:
             forward_batch.prepare_attn_tp_scatter_input(self)
 

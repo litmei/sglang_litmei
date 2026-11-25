@@ -730,15 +730,16 @@ def merge_to_csv(
         )
 
         # Per-stage converted stats as reference: what each stage's jsonl
-        # yields on its own, labeled by source file. DRAFT_EXTEND (MTP
-        # draft) groups are already covered by the merged summary above,
-        # so skip them here to avoid repeating that data.
+        # yields on its own, labeled by source file. DRAFT_* groups (the draft
+        # model's prefill-extend / decode, and its own DRAFT_EXTEND) are
+        # already covered by the merged summary above, so skip them here to
+        # avoid repeating that data.
         if with_sources:
             for file_path, (group_order, groups) in zip(files, stages):
                 f.write(f"## source: {os.path.basename(file_path)}\n")
-                kept_order = [k for k in group_order if k[0] != "DRAFT_EXTEND"]
+                kept_order = [k for k in group_order if not k[0].startswith("DRAFT_")]
                 kept_groups = {
-                    k: v for k, v in groups.items() if k[0] != "DRAFT_EXTEND"
+                    k: v for k, v in groups.items() if not k[0].startswith("DRAFT_")
                 }
                 write_table_rows(
                     f,
