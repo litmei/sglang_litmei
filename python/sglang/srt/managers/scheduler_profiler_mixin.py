@@ -22,6 +22,12 @@ if TYPE_CHECKING:
 
 _is_npu = is_npu()
 _is_cpu_920f = is_cpu_920f()
+# Opt-in switch: run a CPU torch.profiler trace alongside the kunpeng graph
+# session. Kept independent of /start_profile so a graph-only session pays no
+# torch-profiler overhead. Read once at import, like the other prof switches.
+_KUNPENG_TORCH_PROFILE = (
+    os.environ.get("SGLANG_KUNPENG_TORCH_PROFILE", "0") == "1"
+)
 if _is_npu:
     import torch_npu
 
@@ -140,9 +146,10 @@ class SchedulerProfilerMixin:
         self: Scheduler, stage: Optional[ForwardMode] = None
     ) -> ProfileReqOutput | None:
         if _is_cpu_920f and is_kunpeng_graph_capture():
-            # Kunpeng graph profile replaces the torch profiler entirely:
-            # start only the graph session (per-replay rows buffered in
-            # memory, flushed on stop) and skip torch.profiler below.
+            # Kunpeng graph session: per-replay rows are buffered in memory and
+            # flushed on stop. A torch.profiler trace is started next to it only
+            # when SGLANG_KUNPENG_TORCH_PROFILE=1, so graph-only runs pay zero
+            # torch-profiler overhead.
             from sglang.srt.hardware_backend.cpu_kunpeng.graph_runner.kunpeng_graph_runner import (
                 kunpeng_graph_profile_start,
             )
@@ -151,16 +158,56 @@ class SchedulerProfilerMixin:
             # torch_profiler_output_dir; kunpeng_graph_profile_start then
             # falls back to SGLANG_TORCH_PROFILER_DIR.
             output_dir = getattr(self, "torch_profiler_output_dir", None)
-            if kunpeng_graph_profile_start(
+            if not kunpeng_graph_profile_start(
                 str(output_dir) if output_dir is not None else None
             ):
                 return ProfileReqOutput(
+                    success=False,
+                    message="Profiling is already in progress. Call /stop_profile first.",
+                )
+
+            if not _KUNPENG_TORCH_PROFILE:
+                return ProfileReqOutput(
                     success=True,
-                    message="Succeeded (kunpeng graph profile session; torch profiler skipped).",
+                    message="Succeeded (kunpeng graph profile session).",
+                )
+
+            resolved_dir = (
+                Path(output_dir).expanduser()
+                if output_dir is not None
+                else Path(os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")).expanduser()
+            )
+            resolved_dir.mkdir(parents=True, exist_ok=True)
+            self.torch_profiler_output_dir = resolved_dir
+            self.profile_id = getattr(self, "profile_id", None) or (
+                f"profile-{int(time.time())}"
+            )
+            self.profile_prefix = getattr(self, "profile_prefix", "") or ""
+            try:
+                self.torch_profiler = torch.profiler.profile(
+                    # CPU-only: graph replays are C++ graph.run calls, so this
+                    # trace covers the eager / python side of each step.
+                    activities=[torch.profiler.ProfilerActivity.CPU],
+                    with_stack=bool(
+                        getattr(self, "torch_profiler_with_stack", None)
+                    ),
+                    record_shapes=bool(
+                        getattr(self, "torch_profiler_record_shapes", None)
+                    ),
+                )
+                self.torch_profiler.start()
+                self.profile_in_progress = True
+            except Exception as exc:
+                self.torch_profiler = None
+                logger.warning("kunpeng torch profiler unavailable: %s", exc)
+                return ProfileReqOutput(
+                    success=True,
+                    message="Succeeded (kunpeng graph profile session; "
+                    "torch profiler unavailable).",
                 )
             return ProfileReqOutput(
-                success=False,
-                message="Profiling is already in progress. Call /stop_profile first.",
+                success=True,
+                message="Succeeded (kunpeng graph profile session + torch CPU trace).",
             )
 
         if envs.SGLANG_PROFILE_V2.get():
@@ -277,14 +324,52 @@ class SchedulerProfilerMixin:
         self: Scheduler, stage: Optional[ForwardMode] = None
     ) -> ProfileReqOutput | None:
         if _is_cpu_920f and is_kunpeng_graph_capture():
-            # Kunpeng graph profile replaces the torch profiler entirely:
-            # stop the graph session (flush buffered rows to the jsonl
-            # files) and skip the torch-profiler export below.
+            # Stop both halves (when the torch profiler half is enabled):
+            # flush the graph replay rows to the jsonl files, then export the
+            # eager CPU trace.
             from sglang.srt.hardware_backend.cpu_kunpeng.graph_runner.kunpeng_graph_runner import (
                 kunpeng_graph_profile_stop,
             )
 
-            if kunpeng_graph_profile_stop():
+            graph_flushed = kunpeng_graph_profile_stop()
+            profiler = getattr(self, "torch_profiler", None)
+            self.torch_profiler = None
+            if profiler is not None:
+                profiler.stop()
+                output_dir = Path(
+                    getattr(self, "torch_profiler_output_dir", None)
+                    or os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")
+                ).expanduser()
+                output_dir.mkdir(parents=True, exist_ok=True)
+                filename_parts = [
+                    getattr(self, "profile_id", None) or "profile",
+                    f"TP-{self.ps.tp_rank}",
+                ]
+                if self.ps.dp_size > 1:
+                    filename_parts.append(f"DP-{self.ps.dp_rank}")
+                if self.ps.pp_size > 1:
+                    filename_parts.append(f"PP-{self.ps.pp_rank}")
+                if self.ps.moe_ep_size > 1:
+                    filename_parts.append(f"EP-{self.ps.moe_ep_rank}")
+                prefix = getattr(self, "profile_prefix", "") or ""
+                filename = (
+                    (prefix + "-" if prefix else "")
+                    + "-".join(filename_parts)
+                    + "-torch.trace.json.gz"
+                )
+                profiler.export_chrome_trace(os.path.join(output_dir, filename))
+                self.profile_in_progress = False
+                if not graph_flushed:
+                    return ProfileReqOutput(
+                        success=False,
+                        message="Profiling is not in progress. Call /start_profile first.",
+                    )
+                return ProfileReqOutput(
+                    success=True,
+                    message="Succeeded (kunpeng graph profile records flushed; "
+                    f"torch trace: {filename}).",
+                )
+            if graph_flushed:
                 return ProfileReqOutput(
                     success=True,
                     message="Succeeded (kunpeng graph profile records flushed).",
