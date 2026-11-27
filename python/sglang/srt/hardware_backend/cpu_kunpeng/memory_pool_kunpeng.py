@@ -37,6 +37,9 @@ class KunpengMHATokenToKVPool(MHATokenToKVPool):
     the pool's free bytes.
     """
 
+    # Marker consumed by attention debug reporting.
+    _kunpeng_hbw_kv = True
+
     def _alloc_kv_buffer(self, shape, dtype=None):
         from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import (
             KunpengHBWPool,
@@ -48,6 +51,40 @@ class KunpengMHATokenToKVPool(MHATokenToKVPool):
         # read before it is written) must not expose stale HBW bytes.
         buffer.zero_()
         return buffer
+
+    def _create_buffers(self):
+        super()._create_buffers()
+        self._report_hbw_placement()
+
+    def _report_hbw_placement(self):
+        """Log whether every KV buffer really is a live HBW-pool allocation."""
+        from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import (
+            KunpengHBWPool,
+        )
+
+        pool = KunpengHBWPool.get_instance()
+        buffers = self.k_buffer + self.v_buffer
+        inside = [pool.contains(buf) for buf in buffers]
+        total_mb = sum(buf.numel() * buf.element_size() for buf in buffers) / 2**20
+        print(
+            f"[KV-HBW] enabled: layer_num={self.layer_num} tokens={self.size} "
+            f"buffers={len(buffers)} in_pool={sum(inside)}/{len(buffers)} "
+            f"kv_bytes={total_mb:.1f}MB | pool_base={pool._base_addr:#x} "
+            f"pool_size={pool.pool_size / 2**20:.0f}MB "
+            f"used={pool.used_bytes / 2**20:.1f}MB "
+            f"free={pool.free_bytes / 2**20:.1f}MB | "
+            f"k0={self.k_buffer[0].data_ptr():#x} "
+            f"v0={self.v_buffer[0].data_ptr():#x}",
+            flush=True,
+        )
+        if not all(inside):
+            missing = [i for i, ok in enumerate(inside) if not ok]
+            print(
+                f"[KV-HBW][ERROR] {len(missing)}/{len(buffers)} KV buffers are "
+                f"NOT live HBW allocations (first indices {missing[:8]}); "
+                "KV is silently falling back to DDR.",
+                flush=True,
+            )
 
 
 class KunpengNSATokenToKVPool(MLATokenToKVPool):

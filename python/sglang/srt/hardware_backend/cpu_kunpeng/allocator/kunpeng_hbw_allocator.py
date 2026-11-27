@@ -312,6 +312,21 @@ class KunpengHBWPool:
         with self._lock:
             self._process_pending_free()
 
+    def contains(self, tensor: torch.Tensor) -> bool:
+        """Debug helper: is *tensor* one of this pool's live allocations?
+
+        Exists so placement diagnostics can prove a tensor (e.g. a KV buffer)
+        really lives in the HBW window instead of ordinary DDR.
+        """
+        offset = tensor.data_ptr() - self._base_addr
+        with self._lock:
+            self._process_pending_free()
+            entry = self._allocated.get(offset)
+            if entry is None:
+                return False
+            _, size, _ = entry
+            return tensor.numel() * tensor.element_size() <= size
+
     def move_to_hbw(
         self,
         ddr_tensor: torch.Tensor,

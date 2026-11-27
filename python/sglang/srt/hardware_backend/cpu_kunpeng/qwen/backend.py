@@ -526,6 +526,41 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
     return output
 
 
+_kv_hbw_runtime_reported = set()
+
+
+def _report_kv_hbw_runtime(pool, layer, kb, vb):
+    """One-shot proof that decode attention reads the HBW-resident KV.
+
+    Only fires for the dense HBW KV pool (``_kunpeng_hbw_kv``); prints the
+    first layer and any layer whose buffers are not live HBW allocations.
+    """
+    if not getattr(type(pool), "_kunpeng_hbw_kv", False):
+        return
+    first = not _kv_hbw_runtime_reported
+    layer_id = int(layer.layer_id)
+    if layer_id in _kv_hbw_runtime_reported:
+        return
+    _kv_hbw_runtime_reported.add(layer_id)
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import (
+            KunpengHBWPool,
+        )
+
+        hbw = KunpengHBWPool.get_instance()
+        k_in, v_in = hbw.contains(kb), hbw.contains(vb)
+    except Exception as exc:  # never let diagnostics break the forward
+        print(f"[KV-HBW][attn] placement check failed: {exc}", flush=True)
+        return
+    if first or not (k_in and v_in):
+        print(
+            f"[KV-HBW][attn] layer={layer.layer_id} "
+            f"k={kb.data_ptr():#x}{tuple(kb.shape)} in_pool={k_in} "
+            f"v={vb.data_ptr():#x}{tuple(vb.shape)} in_pool={v_in}",
+            flush=True,
+        )
+
+
 class QwenAttention:
     def __init__(self):
         initialize()
@@ -617,6 +652,7 @@ class QwenAttention:
         kv_width = layer.tp_k_head_num * dim
         kb = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
         vb = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
+        _report_kv_hbw_runtime(fb.token_to_kv_pool, layer, kb, vb)
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
                 kb.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
