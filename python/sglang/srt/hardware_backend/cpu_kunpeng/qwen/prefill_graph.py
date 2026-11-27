@@ -538,11 +538,11 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache, eager=False):
         with pp_span("attn.prefill_kv_store"):
             ops.set_kv_buffer_kunpeng(
                 keys.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
             ops.set_kv_buffer_kunpeng(
                 values.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
     query = contiguous(q.reshape(-1, heads, dim))
     output = ops.alloc_buffer(query.numel(), dtype=query.dtype).view(query.shape)

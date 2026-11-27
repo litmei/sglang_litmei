@@ -2214,16 +2214,36 @@ class KunpengGraphRunner:
         if _graph_profile_active and not skip_idle_log:
             row = graph.get_profile_row()
             op_names = graph.profile_op_names()
+            meta = {
+                "forward_mode": forward_mode,
+                "count": len(op_names),
+                "total_tokens": total_tokens,
+                "batch_size": forward_batch.batch_size,
+            }
+            # Per-step KV working set for the roofline companion script. Only
+            # decode steps have a meaningful cached sequence; the sum is read
+            # outside the timed region, after graph.run().
+            if forward_batch.forward_mode.is_decode():
+                try:
+                    seq_lens = forward_batch.seq_lens
+                    if seq_lens is not None:
+                        meta["seq_len_sum"] = int(seq_lens.sum())
+                except Exception:
+                    pass
+            try:
+                meta["kv_dtype_bytes"] = self.model_runner.kv_cache_dtype.itemsize
+            except Exception:
+                meta["kv_dtype_bytes"] = 2
+            from sglang.srt.hardware_backend.cpu_kunpeng.graph_runner.profile_metrics import (
+                op_traffic_list,
+            )
+
             record = (
                 self._graph_profile_path(),
                 row,
                 op_names,
-                {
-                    "forward_mode": forward_mode,
-                    "count": len(op_names),
-                    "total_tokens": total_tokens,
-                    "batch_size": forward_batch.batch_size,
-                },
+                meta,
+                op_traffic_list(op_names, meta),
             )
             with _graph_profile_lock:
                 # Re-check: the session may have been stopped meanwhile.
@@ -2332,8 +2352,13 @@ def kunpeng_graph_profile_stop() -> bool:
         for entry in runner._sglang_graph_cache.values():
             entry[0].enable_profile(False)
     by_path: dict = {}
-    for path, row, op_names, meta in records:
-        by_path.setdefault(path, []).append((row, op_names, meta))
+    for record in records:
+        if len(record) == 5:
+            path, row, op_names, meta, op_metrics = record
+            by_path.setdefault(path, []).append((row, op_names, meta, op_metrics))
+        else:
+            path, row, op_names, meta = record
+            by_path.setdefault(path, []).append((row, op_names, meta))
     if by_path:
         from sglang.srt.graph.profile import write_profiles
 

@@ -488,6 +488,11 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
     free of a row-count limit above the kernel's single-call capacity.
     """
     rows = query.shape[0]
+    # Shape suffix for the graph profile: the roofline companion derives KV
+    # bytes (via the per-step seq_len_sum in the meta record) from these dims.
+    attn_profile = (
+        f"@H{query.shape[1]}xKV{kb.shape[1]}xD{query.shape[2]}"
+    )
     dense = (
         query.shape[2] != 256
         or query.shape[1] not in (2, 6)
@@ -502,11 +507,17 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
             if is_capturing() and rows >= 8 and rows <= GQA_ROW_BLOCK
             else ops.qwen_gqa_decode
         )
-        output, _ = op(query, kb, vb, table, requests, lengths, scale)
+        output, _ = op(
+            query, kb, vb, table, requests, lengths, scale,
+            profile_name=op.name + attn_profile,
+        )
         return output
     if not is_capturing() or rows <= GQA_ROW_BLOCK:
         op = ops.qwen_gqa_rows if is_capturing() and rows >= 8 else ops.qwen_gqa_decode
-        output, _ = op(query, kb, vb, table, requests, lengths, scale)
+        output, _ = op(
+            query, kb, vb, table, requests, lengths, scale,
+            profile_name=op.name + attn_profile,
+        )
         return output
     output = ops.alloc_buffer(
         rows * query.shape[1] * query.shape[2], dtype=query.dtype
@@ -521,6 +532,7 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
             requests[begin:stop],
             lengths[begin:stop],
             scale,
+            profile_name="qwen_gqa_rows" + attn_profile,
         )
         ops.copy_kunpeng(output[begin:stop], piece)
     return output
@@ -583,11 +595,11 @@ class QwenAttention:
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
                 kb.view(-1, kv_width), loc, k.reshape(-1, kv_width).contiguous(),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
             ops.set_kv_buffer_kunpeng(
                 vb.view(-1, kv_width), loc, v.reshape(-1, kv_width).contiguous(),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
         # The provider precomputes the ragged mapping; the ordinary eager path
         # has no binding and derives it here.
@@ -615,11 +627,11 @@ class QwenAttention:
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
                 kb.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
             ops.set_kv_buffer_kunpeng(
                 vb.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
         steps = fb.spec_info.draft_token_num
         requests = getattr(fb.spec_info, "_kunpeng_verify_requests", None)
@@ -656,11 +668,11 @@ class QwenAttention:
         if save_kv_cache:
             ops.set_kv_buffer_kunpeng(
                 kb.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
             ops.set_kv_buffer_kunpeng(
                 vb.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
-                profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
+                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
         query = contiguous(q.reshape(-1, layer.tp_q_head_num, dim))
         output = rowwise_gqa(

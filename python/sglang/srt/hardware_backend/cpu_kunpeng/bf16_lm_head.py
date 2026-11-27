@@ -132,10 +132,18 @@ def try_linear(x, head, bias=None):
     plan = _plan(m, prepared["n"], prepared["k"])
     if plan is None or plan != {key: prepared[key] for key in plan}:
         return None
-    activation = ops.bf16_gemm_pack_kunpeng(x, m, plan["tile_k"])
+    activation = ops.bf16_gemm_pack_kunpeng(
+        x, m, plan["tile_k"],
+        profile_name=f"bf16_gemm_pack_kunpeng@M{m}xK{prepared['k']}",
+    )
     # One full-K task has no partials and never reads tmpc.
     workspace = ops.alloc_buffer(1, dtype=torch.bfloat16)
-    return ops.bf16_packed_gemm_kunpeng(activation, packed, workspace, plan["workers"])
+    return ops.bf16_packed_gemm_kunpeng(
+        activation, packed, workspace, plan["workers"],
+        profile_name=(
+            f"bf16_packed_gemm_kunpeng@M{m}xN{prepared['n']}xK{prepared['k']}"
+        ),
+    )
 
 
 def placement_snapshot(model, pool):
@@ -202,6 +210,15 @@ def linear(x, head, bias=None):
         return ops.tensor_mm(x, head.weight)
     # General path: same packed buffer and tiling that prepare() recorded.
     k = head._kunpeng_lm_head_plan["tile_k"]
-    packed = ops.bf16_gemm_pack_kunpeng(x, x.shape[0], k)
+    n, k_full = map(int, head.weight.shape)
+    packed = ops.bf16_gemm_pack_kunpeng(
+        x, x.shape[0], k,
+        profile_name=f"bf16_gemm_pack_kunpeng@M{x.shape[0]}xK{k_full}",
+    )
     workspace = ops.alloc_buffer(1, dtype=x.dtype)
-    return ops.bf16_packed_gemm_kunpeng(packed, getattr(head, _BUFFER), workspace, 32)
+    return ops.bf16_packed_gemm_kunpeng(
+        packed, getattr(head, _BUFFER), workspace, 32,
+        profile_name=(
+            f"bf16_packed_gemm_kunpeng@M{x.shape[0]}xN{n}xK{k_full}"
+        ),
+    )
