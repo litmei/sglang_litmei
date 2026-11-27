@@ -330,6 +330,9 @@ class QwenHybridGraphProvider:
                         flush=True,
                     )
         if communicator is not None:
+            for shm_width, tensor in sorted(communicator.shm_tensors.items()):
+                persistent(f"collective.shm.{shm_width}", tensor)
+            persistent("collective.dummy", communicator.dummy_tensor)
         with pp_span("bind.contract"):
             return GraphBindings(
                 inputs,
