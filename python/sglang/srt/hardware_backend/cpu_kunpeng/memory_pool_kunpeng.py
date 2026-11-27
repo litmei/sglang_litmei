@@ -17,9 +17,37 @@ import logging
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, get_tensor_size_bytes
+from sglang.srt.mem_cache.memory_pool import (
+    MLATokenToKVPool,
+    MHATokenToKVPool,
+    get_tensor_size_bytes,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class KunpengMHATokenToKVPool(MHATokenToKVPool):
+    """Dense MHA/GQA KV pool resident in HBW (HBM) on the Kunpeng 920F backend.
+
+    The k/v buffers are sub-allocated from the process-wide ``KunpengHBWPool``
+    (the same pool that holds resident weights and the decode-graph buffers),
+    so the attention kernels read them at HBM bandwidth instead of DDR. The
+    caller must size ``size`` to the HBW budget the pool can spare;
+    ``ModelRunnerKVCacheMixin._kunpeng_hbw_kv_token_capacity`` derives it from
+    the pool's free bytes.
+    """
+
+    def _alloc_kv_buffer(self, shape, dtype=None):
+        from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import (
+            KunpengHBWPool,
+        )
+
+        pool = KunpengHBWPool.get_instance()
+        buffer = pool.alloc(shape, dtype or self.store_dtype, label="kv_cache")
+        # Match the baseline torch.zeros pool: the padding slot (and any row
+        # read before it is written) must not expose stale HBW bytes.
+        buffer.zero_()
+        return buffer
 
 
 class KunpengNSATokenToKVPool(MLATokenToKVPool):

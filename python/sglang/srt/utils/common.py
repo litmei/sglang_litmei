@@ -271,6 +271,26 @@ def is_kunpeng_hbw_resident_graph() -> bool:
     return value == "1"
 
 
+def is_kunpeng_hbw_resident_kv() -> bool:
+    """Whether a dense (MHA/GQA) KV pool is allocated from the HBW pool.
+
+    Opt-in: the pool's k/v buffers become resident in HBM instead of DDR. The
+    token capacity is capped to the HBW bytes left after weights, the packed
+    LM head and the decode-graph reserve (see
+    ``ModelRunnerKVCacheMixin._kunpeng_hbw_kv_token_capacity``). Off by default
+    because it changes the pool size of every pure-attention model on 920F.
+    """
+    if not is_kunpeng_hbw_pool():
+        return False
+    value = os.environ.get("SGLANG_KUNPENG_HBW_RESIDENT_KV", "0")
+    if value not in ("0", "1"):
+        raise ValueError(
+            f"Invalid value {value!r} for "
+            "SGLANG_KUNPENG_HBW_RESIDENT_KV: must be '0' or '1'"
+        )
+    return value == "1"
+
+
 def validate_kunpeng_hbw_residency() -> dict:
     """Resolve all HBW residency switches; raises on conflicting config."""
     return {

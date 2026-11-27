@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -41,6 +42,8 @@ from sglang.srt.utils.common import (
     is_cpu_920f,
     is_float4_e2m1fn_x2,
     is_hip,
+    is_kunpeng_hbw_pool,
+    is_kunpeng_hbw_resident_kv,
     is_npu,
     is_cpu,
 )
@@ -175,6 +178,80 @@ class ModelRunnerKVCacheMixin:
             )
             budget = int(tensor.item())
         return budget
+
+    def _kunpeng_kv_resident_in_hbw(self: ModelRunner) -> bool:
+        """Whether this runner's dense KV pool should live in the HBW pool.
+
+        Only a pure-attention target qualifies: MLA/NSA and hybrid GDN pools
+        have their own layouts, an attached MTP draft must keep its independent
+        DDR KV (see ``validate_borrowed_pools``), and the HBW allocator only
+        understands the bf16/fp16 element sizes the dense kernels use.
+        """
+        if not (
+            _is_cpu_920f and is_kunpeng_hbw_pool() and is_kunpeng_hbw_resident_kv()
+        ):
+            return False
+        if (
+            self.is_draft_worker
+            or self.mambaish_config is not None
+            or self.use_mla_backend
+        ):
+            return False
+        if is_float4_e2m1fn_x2(self.kv_cache_dtype):
+            return False
+        if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
+            return False
+        pool = getattr(
+            getattr(self, "kunpeng_runner", None), "weight_hbw_pool", None
+        )
+        return pool is not None
+
+    def _kunpeng_hbw_kv_reserve_bytes(self: ModelRunner) -> int:
+        """HBW bytes to keep for consumers that allocate after the KV pool.
+
+        In order those are the packed LM head (allocated by the attention
+        backend after ``init_memory_pool``) and the decode graph, whose pool
+        claims whatever HBW is still free at the first capture. Anything not
+        used by the LM head simply flows to the graph pool, so an over-estimate
+        is never lost.
+        """
+        reserve_mb = int(
+            os.environ.get("SGLANG_KUNPENG_HBW_GRAPH_RESERVE_MB", "256")
+        )
+        reserve = max(0, reserve_mb) * 1024 * 1024
+        weight = getattr(getattr(self.model, "lm_head", None), "weight", None)
+        if weight is not None and weight.dim() == 2 and weight.dtype == torch.bfloat16:
+            reserve += weight.numel() * weight.element_size()
+        return reserve
+
+    def _kunpeng_hbw_kv_token_capacity(
+        self: ModelRunner, configurator, page_size: int
+    ) -> Optional[int]:
+        """Token capacity of a dense KV pool that fits in the free HBW bytes.
+
+        ``None`` when the pool is not HBW-resident. The pool stores
+        ``size + page_size`` rows per layer buffer, hence the page subtraction.
+        """
+        if not self._kunpeng_kv_resident_in_hbw():
+            return None
+        cell_size = int(getattr(configurator, "_cell_size", 0))
+        if cell_size <= 0:
+            return None
+        pool = self.kunpeng_runner.weight_hbw_pool
+        reserve = self._kunpeng_hbw_kv_reserve_bytes()
+        budget = pool.free_bytes - reserve
+        tokens = budget // cell_size - page_size
+        if tokens < page_size:
+            raise RuntimeError(
+                "HBW-resident KV has no room: HBW free "
+                f"{pool.free_bytes / 2**20:.1f} MB, reserve "
+                f"{reserve / 2**20:.1f} MB, per-token KV "
+                f"{cell_size / 1024:.1f} KiB. Raise "
+                "SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB, lower "
+                "SGLANG_KUNPENG_HBW_GRAPH_RESERVE_MB, or set "
+                "SGLANG_KUNPENG_HBW_RESIDENT_KV=0."
+            )
+        return tokens // page_size * page_size
 
     def handle_max_mamba_cache(self: ModelRunner, total_rest_memory):
         config = self.mambaish_config
@@ -704,7 +781,14 @@ class ModelRunnerKVCacheMixin:
                         ),
                     )
                 else:
-                    self.token_to_kv_pool = MHATokenToKVPool(
+                    pool_cls = MHATokenToKVPool
+                    if self._kunpeng_kv_resident_in_hbw():
+                        from sglang.srt.hardware_backend.cpu_kunpeng.memory_pool_kunpeng import (
+                            KunpengMHATokenToKVPool,
+                        )
+
+                        pool_cls = KunpengMHATokenToKVPool
+                    self.token_to_kv_pool = pool_cls(
                         self.max_total_num_tokens,
                         page_size=self.page_size,
                         dtype=self.kv_cache_dtype,
@@ -938,9 +1022,26 @@ class ModelRunnerKVCacheMixin:
             page_size,
         )
 
+        # HBW-resident KV must fit the bytes the pool can spare after weights.
+        # Cap before the user constraint/PP sync so all limits compose; the
+        # pool is created from this capacity in _init_pools.
+        capacity = config.max_total_num_tokens
+        hbw_tokens = self._kunpeng_hbw_kv_token_capacity(configurator, page_size)
+        if hbw_tokens is not None and hbw_tokens < capacity:
+            logger.info(
+                "HBW-resident KV: capping max_total_num_tokens %d -> %d "
+                "(free HBW after weights minus the LM-head/graph reserve)",
+                capacity,
+                hbw_tokens,
+            )
+            capacity = hbw_tokens
+            config = configurator.calculate_pool_sizes_from_max_tokens(
+                capacity, page_size
+            )
+
         # Apply external constraints (user cap, page alignment, PP sync)
-        constrained = self._apply_token_constraints(config.max_total_num_tokens)
-        if constrained != config.max_total_num_tokens:
+        constrained = self._apply_token_constraints(capacity)
+        if constrained != capacity:
             config = configurator.calculate_pool_sizes_from_max_tokens(
                 constrained, page_size
             )

@@ -34,6 +34,11 @@ export SGLANG_KUNPENG_TORCH_NUM_THREADS=$THREADS
 # a private per-rank pool instead of the 4000MiB split budget.
 export SGLANG_KUNPENG_SHARED_HBW_BACKING=0
 export SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB=$POOL_MB
+# Dense Qwen3 KV lives in the same HBW pool: its k/v buffers are allocated
+# there and --max-total-tokens is automatically capped to the bytes left after
+# weights, the packed LM head and a decode-graph reserve. Raise POOL_MB for a
+# larger KV capacity (0.6B costs ~112 KiB per token).
+export SGLANG_KUNPENG_HBW_RESIDENT_KV=1
 # kuccl_pg only ships inside the PyInstaller image (_internal/kuccl) or is found
 # on PYTHONPATH via $KUCCL_PATH. tp1 has no model-parallel collectives, so gloo
 # is enough; set SGLANG_ENABLE_KUCCL=1 plus PYTHONPATH=$KUCCL_PATH:$PYTHONPATH

@@ -912,6 +912,19 @@ class MHATokenToKVPool(KVCache):
             num_stages=2,
         )
 
+    def _alloc_kv_buffer(self, shape, dtype=None):
+        """Allocate one per-layer K/V buffer.
+
+        Overridable so a memory backend (e.g. the Kunpeng HBW pool) can place
+        the pool in a different physical memory while keeping the base class's
+        pointer/stride bookkeeping unchanged.
+        """
+        return torch.zeros(
+            shape,
+            dtype=self.store_dtype if dtype is None else dtype,
+            device=self.device,
+        )
+
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
@@ -921,20 +934,14 @@ class MHATokenToKVPool(KVCache):
             ):
                 # [size, head_num, head_dim] for each layer
                 # The padded slot 0 is used for writing dummy outputs from padded tokens.
+                m = self.size + self.page_size
+
                 self.k_buffer = [
-                    torch.zeros(
-                        (self.size + self.page_size, self.head_num, self.head_dim),
-                        dtype=self.store_dtype,
-                        device=self.device,
-                    )
+                    self._alloc_kv_buffer((m, self.head_num, self.head_dim))
                     for _ in range(self.layer_num)
                 ]
                 self.v_buffer = [
-                    torch.zeros(
-                        (self.size + self.page_size, self.head_num, self.v_head_dim),
-                        dtype=self.store_dtype,
-                        device=self.device,
-                    )
+                    self._alloc_kv_buffer((m, self.head_num, self.v_head_dim))
                     for _ in range(self.layer_num)
                 ]
 
