@@ -3164,10 +3164,27 @@ class Withable(Generic[T]):
             self._value = None
 
 
+def _is_kunpeng_fastpath_no_mlp_split(server_args: ServerArgs) -> bool:
+    skip_mlp_sync = envs.SGLANG_KUNPENG_FASTPATH_SKIP_MLP_SYNC.get()
+    if not (skip_mlp_sync or is_cpu_920f()):
+        return False
+    if not getattr(server_args, "enable_dp_attention", False):
+        return False
+    tp_size = getattr(server_args, "tp_size", 1) or 1
+    cp_size = getattr(server_args, "attn_cp_size", 1) or 1
+    dp_size = getattr(server_args, "dp_size", 1) or 1
+    # attention TP within each DP group; ==1 means MLP is not split.
+    attn_tp_size = tp_size // cp_size // dp_size
+    return attn_tp_size <= 1
+
+
 def require_mlp_tp_gather(server_args: ServerArgs):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
     """
+    if _is_kunpeng_fastpath_no_mlp_split(server_args):
+        return False
+
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
     if server_args.enable_dp_attention:
@@ -3210,6 +3227,8 @@ def require_gathered_buffer(server_args: ServerArgs):
 
 
 def require_mlp_sync(server_args: ServerArgs):
+    if _is_kunpeng_fastpath_no_mlp_split(server_args):
+        return False
     return server_args.enable_dp_attention or require_gathered_buffer(server_args)
 
 
