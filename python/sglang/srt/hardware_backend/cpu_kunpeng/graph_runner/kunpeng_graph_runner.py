@@ -2230,6 +2230,25 @@ class KunpengGraphRunner:
                         meta["seq_len_sum"] = int(seq_lens.sum())
                 except Exception:
                     pass
+            else:
+                # Prefill KV working set per request: the shared prefill
+                # attention packs (prefix + chunk) rows and its causal FLOPs
+                # need sum(c*p) and sum(c*(c+1)/2), which the pairwise sums below
+                # preserve without shipping per-request lists into the record.
+                try:
+                    counts = forward_batch.extend_seq_lens
+                    prefixes = forward_batch.extend_prefix_lens
+                    if counts is not None:
+                        counts = counts.long()
+                        tokens = int(counts.sum())
+                        meta["extend_tokens"] = tokens
+                        meta["extend_count_sq_sum"] = int((counts * counts).sum())
+                        if prefixes is not None:
+                            prefixes = prefixes.long()
+                            meta["extend_prefix_sum"] = int(prefixes.sum())
+                            meta["extend_cp_sum"] = int((counts * prefixes).sum())
+                except Exception:
+                    pass
             try:
                 meta["kv_dtype_bytes"] = self.model_runner.kv_cache_dtype.itemsize
             except Exception:

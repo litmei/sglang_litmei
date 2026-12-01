@@ -565,6 +565,10 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache, eager=False):
             scratch,
             float(layer.scaling),
             True,  # Same live metadata was validated before the two KV stores above.
+            # Shape suffix for the graph profile: the roofline companion derives
+            # KV bytes and attention FLOPs (via the extend_* sums in the meta
+            # record) from these static dims.
+            profile_name=f"qwen_prefill_shared@H{heads}xKV{kv_heads}xD{dim}",
         )
     # The padding tail of `output` is zeroed by the shared kernel itself: it
     # recomputes the live coverage from the replayed metadata, while a slice

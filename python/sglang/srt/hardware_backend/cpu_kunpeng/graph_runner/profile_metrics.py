@@ -4,8 +4,9 @@ The graph profiler records only op names and durations. Call sites that care
 about bandwidth / throughput carry their static shape in the ``profile_name``
 suffix (e.g. ``bf16_packed_gemm_kunpeng@M1xN1024xK1024``,
 ``set_kv_buffer_kunpeng@main_kv_ddr_k@R1xW1024``,
-``qwen_gqa_decode@H16xKV8xD128``), and the runner puts the per-step
-``seq_len_sum`` plus the KV element size in the meta record. This module turns
+``qwen_gqa_decode@H16xKV8xD128``, ``qwen_prefill_shared@H16xKV8xD128``), and
+the runner puts the per-step ``seq_len_sum`` (decode) or the ``extend_*`` sums
+(prefill) plus the KV element size in the meta record. This module turns
 those into per-occurrence ``(bytes, flops)`` metrics, which are written next to
 each op record in the profile jsonl.
 
@@ -50,6 +51,35 @@ def op_traffic(name: str, meta: dict):
         # QK^T + PV: 2 * (2 * heads * seq * dim).
         flops = _FOUR * heads * seq * dim
         return (read, flops)
+
+    if base == "qwen_prefill_shared":
+        match = _ATTN.search(name)
+        if match is None:
+            return (0, 0)
+        heads, kv_heads, dim = _ints(match)
+        tokens = int(meta.get("extend_tokens", 0) or 0)
+        if tokens <= 0:
+            return (0, 0)
+        prefix = int(meta.get("extend_prefix_sum", 0) or 0)
+        pair = int(meta.get("extend_cp_sum", 0) or 0)
+        square = int(meta.get("extend_count_sq_sum", 0) or 0)
+        # QK^T + PV over the causal chunk: query row i reads prefix + i + 1
+        # keys, so 4 * H * D * (sum(c*p) + sum(c*(c+1)/2)).
+        flops = _FOUR * heads * dim * (pair + (square + tokens) // 2)
+        # Packed K/V are expanded to every query head, while the gather reads
+        # the pool through the KV-head view; the kernel also round-trips Q and
+        # the result through its staging buffers, and zeroes the padding tail.
+        rows = tokens + prefix
+        padded = int(meta.get("total_tokens", 0) or 0)
+        act = 2  # Q / output staging is BF16, independent of the KV dtype.
+        traffic = (
+            2 * rows * heads * dim * elem  # packed_k + packed_v write
+            + 2 * rows * kv_heads * dim * elem  # gather read from the KV pool
+            + 2 * rows * heads * dim * elem  # flash attention reads packed K/V
+            + 4 * tokens * heads * dim * act  # Q/result staging in + out
+            + max(padded - tokens, 0) * heads * dim * act  # padding tail zeroed
+        )
+        return (traffic, flops)
 
     if base == "set_kv_buffer_kunpeng":
         match = _KV_WRITE.search(name)
