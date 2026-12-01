@@ -158,6 +158,16 @@ def op_traffic(name: str, meta: dict):
         # BF16 [tokens, 2 * width] in, BF16 [tokens, width] out.
         return (3 * tokens * width * 2, 0)
 
+    if base == "silu_mul_quant_kunpeng":
+        tokens = int(meta.get("total_tokens", 0) or 0)
+        width = int(meta.get("intermediate_size", 0) or 0)
+        if tokens <= 0 or width <= 0:
+            return (0, 0)
+        # BF16 gate + up in, the fused product written back over the up half
+        # and read again to quantize, INT8 out + one F32 row scale.  Same
+        # traffic as silu_and_mul + quant_kunpeng, in one kernel.
+        return (tokens * 9 * width + 4 * tokens, 0)
+
     if base == "embedding_kunpeng":
         tokens = int(meta.get("total_tokens", 0) or 0)
         hidden = int(meta.get("hidden_size", 0) or 0)
