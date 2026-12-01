@@ -2220,6 +2220,17 @@ class KunpengGraphRunner:
                 "total_tokens": total_tokens,
                 "batch_size": forward_batch.batch_size,
             }
+            # Shape-only ops (rmsnorm / quant / fused norms) carry no suffix in
+            # their profile_name; their traffic follows from the token count
+            # and the model width.
+            try:
+                model_config = self.model_runner.model_config
+                meta["hidden_size"] = int(model_config.hidden_size)
+                meta["intermediate_size"] = int(
+                    getattr(model_config, "intermediate_size", 0) or 0
+                )
+            except Exception:
+                pass
             # Per-step KV working set for the roofline companion script. Only
             # decode steps have a meaningful cached sequence; the sum is read
             # outside the timed region, after graph.run().

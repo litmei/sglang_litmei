@@ -106,6 +106,66 @@ def op_traffic(name: str, meta: dict):
         # Read + write of one BF16 [m, k] tile.
         return (2 * m * k * 2, 0)
 
+    if base.startswith("s8_s8_gemm_bf16_dq_kunpeng"):
+        match = _GEMM.search(name)
+        if match is None:
+            return (0, 0)
+        m, n, k = _ints(match)
+        # INT8 act [m, k] (read) + the kernel's own act pack (write + read of
+        # the [m, k] int8 scratch) + INT8 weight [n, k] + BF16 output [m, n]
+        # + one F32 row scale per token.
+        traffic = 3 * m * k + n * k + 2 * m * n + 4 * m
+        return (traffic, 2 * m * n * k)
+
+    if base == "quant_kunpeng":
+        tokens = int(meta.get("total_tokens", 0) or 0)
+        hidden = int(meta.get("hidden_size", 0) or 0)
+        if tokens <= 0 or hidden <= 0:
+            return (0, 0)
+        # BF16 in [tokens, hidden] -> INT8 out + one F32 row scale.
+        return (3 * tokens * hidden + 4 * tokens, 0)
+
+    if base in ("rmsnorm_kunpeng", "fused_add_rmsnorm_kunpeng"):
+        tokens = int(meta.get("total_tokens", 0) or 0)
+        hidden = int(meta.get("hidden_size", 0) or 0)
+        if tokens <= 0 or hidden <= 0:
+            return (0, 0)
+        # BF16 acts + BF16 weight; the fused variant also reads the residual.
+        reads = 2 if base.startswith("fused") else 1
+        return ((reads + 1) * tokens * hidden * 2 + hidden * 2, 0)
+
+    if base == "fused_add_rmsnorm_quant_kunpeng":
+        tokens = int(meta.get("total_tokens", 0) or 0)
+        hidden = int(meta.get("hidden_size", 0) or 0)
+        if tokens <= 0 or hidden <= 0:
+            return (0, 0)
+        # Acts + residual in (BF16), BF16 acts out, INT8 copy out and its
+        # per-token F32 scale.
+        traffic = (
+            2 * tokens * hidden * 2  # acts + residual in (BF16)
+            + tokens * hidden * 2  # normalized acts out (BF16)
+            + tokens * hidden  # INT8 copy out
+            + 4 * tokens  # per-token F32 scale
+            + hidden * 2  # BF16 weight
+        )
+        return (traffic, 0)
+
+    if base == "sgl_kernel.silu_and_mul_cpu.default":
+        tokens = int(meta.get("total_tokens", 0) or 0)
+        width = int(meta.get("intermediate_size", 0) or 0)
+        if tokens <= 0 or width <= 0:
+            return (0, 0)
+        # BF16 [tokens, 2 * width] in, BF16 [tokens, width] out.
+        return (3 * tokens * width * 2, 0)
+
+    if base == "embedding_kunpeng":
+        tokens = int(meta.get("total_tokens", 0) or 0)
+        hidden = int(meta.get("hidden_size", 0) or 0)
+        if tokens <= 0 or hidden <= 0:
+            return (0, 0)
+        # Token ids in (int32/int64) + one gathered BF16 row out per token.
+        return (tokens * hidden * 2 + tokens * 4, 0)
+
     return (0, 0)
 
 
