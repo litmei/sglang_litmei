@@ -421,9 +421,9 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
         // removes two single-threaded staging copies per segment
         // (count * heads * dim * 2 bytes each) that the op used to pay.
         qwen_prefill_flash_shared_gather(
-            t[0].select(0, start).narrow(0, 0, count), t[1], t[2],
+            t[0].narrow(0, start, count), t[1], t[2],
             t[3].select(0, req).narrow(0, 0, length),
-            t[9].select(0, start).narrow(0, 0, count), t[11], t[12], t[14], count,
+            t[9].narrow(0, start, count), t[11], t[12], t[14], count,
             scale);
         covered += count;
     }
