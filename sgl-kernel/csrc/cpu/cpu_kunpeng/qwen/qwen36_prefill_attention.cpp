@@ -15,27 +15,69 @@ static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
                                int64_t count, int64_t length, double scale) {
     const int64_t dim = q.size(2), threads = kutacc::get_thread_num();
     auto [br, bc] = kutacc::get_flash_attention_block();
-    int64_t offset = 0;
-    auto alloc = [&](at::ScalarType dtype, std::vector<int64_t> shape) {
-        int64_t bytes = at::elementSize(dtype);
-        for (auto n : shape)
-            bytes *= n;
-        TORCH_CHECK(offset + bytes <= workspace.numel(), "Qwen prefill scratch too small");
-        auto view = workspace.slice(0, offset, offset + bytes).view(dtype).reshape(shape);
-        offset += (bytes + 63) / 64 * 64;
-        return view;
+    const bool debug_split = std::getenv("SGLANG_KUTACC_FA_DEBUG") != nullptr && count >= 512;
+    const auto debug_a0 = std::chrono::steady_clock::now();
+
+    // These scratch views and the two length tensors depend only on the (fixed)
+    // workspace and the block shape, but every ATen call costs far more than
+    // the kernel launch on this backend.  Build them once and reuse them.
+    struct Scratch {
+        const void *workspace = nullptr;
+        int64_t numel = -1, threads = -1, br = -1, bc = -1, dim = -1, vo = -1;
+        // Holds the workspace alive so its address cannot be reused by a new
+        // allocation that would silently match the cached views.
+        at::Tensor workspace_ref;
+        at::Tensor pq, s, old_o, new_o, old_m, new_m, old_l, new_l, qsl, ksl;
     };
-    auto pq = alloc(at::kBFloat16, {threads, br * dim});
-    auto s = alloc(at::kFloat, {threads, bc * br});
-    auto old_o = alloc(at::kFloat, {threads, br, v.size(2)});
-    auto new_o = alloc(at::kFloat, {threads, br, v.size(2)});
-    auto old_m = alloc(at::kFloat, {threads, br});
-    auto new_m = alloc(at::kFloat, {threads, br});
-    auto old_l = alloc(at::kFloat, {threads, br});
-    auto new_l = alloc(at::kFloat, {threads, br});
-    auto qsl = at::tensor({0, static_cast<int>(count)}, at::kInt);
-    auto ksl = at::tensor({0, static_cast<int>(length)}, at::kInt);
+    static Scratch scratch;
+    if (scratch.workspace != workspace.data_ptr() || scratch.numel != workspace.numel() ||
+        scratch.threads != threads || scratch.br != br || scratch.bc != bc ||
+        scratch.dim != dim || scratch.vo != v.size(2)) {
+        int64_t offset = 0;
+        auto alloc = [&](at::ScalarType dtype, std::vector<int64_t> shape) {
+            int64_t bytes = at::elementSize(dtype);
+            for (auto n : shape)
+                bytes *= n;
+            TORCH_CHECK(offset + bytes <= workspace.numel(), "Qwen prefill scratch too small");
+            auto view = workspace.slice(0, offset, offset + bytes).view(dtype).reshape(shape);
+            offset += (bytes + 63) / 64 * 64;
+            return view;
+        };
+        scratch.pq = alloc(at::kBFloat16, {threads, br * dim});
+        scratch.s = alloc(at::kFloat, {threads, bc * br});
+        scratch.old_o = alloc(at::kFloat, {threads, br, v.size(2)});
+        scratch.new_o = alloc(at::kFloat, {threads, br, v.size(2)});
+        scratch.old_m = alloc(at::kFloat, {threads, br});
+        scratch.new_m = alloc(at::kFloat, {threads, br});
+        scratch.old_l = alloc(at::kFloat, {threads, br});
+        scratch.new_l = alloc(at::kFloat, {threads, br});
+        scratch.qsl = at::zeros({2}, at::kInt);
+        scratch.ksl = at::zeros({2}, at::kInt);
+        scratch.workspace_ref = workspace;
+        scratch.workspace = workspace.data_ptr();
+        scratch.numel = workspace.numel();
+        scratch.threads = threads;
+        scratch.br = br;
+        scratch.bc = bc;
+        scratch.dim = dim;
+        scratch.vo = v.size(2);
+    }
+    // Only the two lengths vary from call to call.
+    scratch.qsl.data_ptr<int32_t>()[1] = static_cast<int32_t>(count);
+    scratch.ksl.data_ptr<int32_t>()[1] = static_cast<int32_t>(length);
+
+    auto &pq = scratch.pq;
+    auto &s = scratch.s;
+    auto &old_o = scratch.old_o;
+    auto &new_o = scratch.new_o;
+    auto &old_m = scratch.old_m;
+    auto &new_m = scratch.new_m;
+    auto &old_l = scratch.old_l;
+    auto &new_l = scratch.new_l;
+    auto &qsl = scratch.qsl;
+    auto &ksl = scratch.ksl;
     std::vector<int64_t> lengths{length}, counts{count};
+    const auto debug_a1 = std::chrono::steady_clock::now();
     kutacc::flash_attention(
         to_kutacc<bfloat16_t, 3>(q), to_kutacc<bfloat16_t, 3>(k), to_kutacc<bfloat16_t, 3>(v),
         to_kutacc<bfloat16_t, 3>(out), to_kutacc<bfloat16_t, 2>(pq),
@@ -44,6 +86,17 @@ static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
         to_kutacc<float, 2>(old_m), to_kutacc<float, 2>(new_m), to_kutacc<float, 2>(old_l),
         to_kutacc<float, 2>(new_l), true, scale, to_kutacc<int, 1>(qsl), to_kutacc<int, 1>(ksl),
         count, lengths, counts, true);
+    if (debug_split) {
+        kutacc::parallel_barrier();
+        const auto debug_a2 = std::chrono::steady_clock::now();
+        const auto alloc_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(debug_a1 - debug_a0).count();
+        const auto kernel_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(debug_a2 - debug_a1).count();
+        std::fprintf(stderr, "[qwen attn] count=%lld alloc_us=%lld kernel_us=%lld\n",
+                     static_cast<long long>(count), static_cast<long long>(alloc_us),
+                     static_cast<long long>(kernel_us));
+    }
 }
 void qwen_prefill_flash_shared(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
                                at::Tensor packed_k, at::Tensor packed_v, at::Tensor workspace,
@@ -173,6 +226,8 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
             }
         }
     });
+    if (debug_split)
+        kutacc::parallel_barrier();
     const auto debug_t1 = std::chrono::steady_clock::now();
     shared_from_packed(q, k, v, out, packed_k, packed_v, workspace, count, length, scale);
     if (debug_split) {
