@@ -188,7 +188,6 @@ class Qwen3Attention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if _USE_KUNPENG_QKNORM_ROPE:
             from sglang.srt.graph import ops
-            from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 
             qw = self.q_norm.weight
             kw = self.k_norm.weight
@@ -196,21 +195,20 @@ class Qwen3Attention(nn.Module):
                 qw = qw.to(torch.bfloat16)
             if kw.dtype != torch.bfloat16:
                 kw = kw.to(torch.bfloat16)
-            with pp_span("attn.qknorm_rope_dense"):
-                q, k = ops.qwen_qknorm_rope_dense(
-                    q,
-                    k,
-                    qw,
-                    kw,
-                    self.registered_graph_rope_cache,
-                    positions,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    self.head_dim,
-                    self.q_norm.variance_epsilon,
-                    0,
-                )
+            q, k = ops.qwen_qknorm_rope_dense(
+                q,
+                k,
+                qw,
+                kw,
+                self.registered_graph_rope_cache,
+                positions,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+                0,
+            )
         else:
             q, k = apply_qk_norm(
                 q=q,

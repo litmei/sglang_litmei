@@ -1397,7 +1397,7 @@ class KunpengGraphRunner:
                 coverage["eager"] += 1
             self._log_decline(forward_batch, reason)
             # Eager fallback – plain model.forward
-            with pp_span("eager_forward"), self._forward_hbw_scope():
+            with self._forward_hbw_scope():
                 return self.model_runner.model.forward(
                     forward_batch.input_ids,
                     forward_batch.positions,
@@ -1407,11 +1407,8 @@ class KunpengGraphRunner:
 
         with pp_span("build_graph_inputs"):
             inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
-        mode_label = (
-            "DRAFT_DECODE" if self.model_runner.is_draft_worker else "decode"
-        )
         return self._graph_forward(
-            forward_batch, inputs, mode_label, use_hbw=True,
+            forward_batch, inputs, "decode", use_hbw=True,
             async_submit=async_submit, **kwargs,
         )
 
@@ -1453,7 +1450,7 @@ class KunpengGraphRunner:
                 row["eager"] += 1
                 row["reasons"][reason] = row["reasons"].get(reason, 0) + 1
             self._log_decline(forward_batch, reason)
-            with pp_span("eager_forward"), self._forward_hbw_scope():
+            with self._forward_hbw_scope():
                 return self.model_runner.model.forward(
                     forward_batch.input_ids,
                     forward_batch.positions,
@@ -1463,18 +1460,11 @@ class KunpengGraphRunner:
 
         if row is not None:
             row["supported"] += 1
-        with pp_span("build_graph_inputs"):
-            inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
-        mode_label = forward_batch.forward_mode.name
-        if self.model_runner.is_draft_worker and mode_label == "EXTEND":
-            # The draft's prefill-extend reuses EXTEND. Label it separately so
-            # stats_to_csv does not pool it with the target prefill (they are
-            # different graphs with different operators).
-            mode_label = "DRAFT_PREFILL"
+        inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
         return self._graph_forward(
             forward_batch,
             inputs,
-            mode_label,
+            forward_batch.forward_mode.name,
             use_hbw=not self.model_runner.is_draft_worker,
             **kwargs,
         )
@@ -1486,7 +1476,7 @@ class KunpengGraphRunner:
         **kwargs,
     ) -> Union[PPProxyTensors, tuple, "_PendingGraphForward"]:
         if not self._graph_supports_forward(forward_batch, kwargs):
-            with pp_span("eager_forward"), self._forward_hbw_scope():
+            with self._forward_hbw_scope():
                 return self.model_runner.model.forward(
                     forward_batch.input_ids,
                     forward_batch.positions,
@@ -1536,9 +1526,9 @@ class KunpengGraphRunner:
         provider = self._provider_for_forward()
         if provider is not None:
             with self._forward_hbw_scope():
-                bindings = provider.bind(self.model_runner, forward_batch, kwargs)
-                with pp_span("bind.validate"):
-                    self._graph_bindings = bindings.validate()
+                self._graph_bindings = provider.bind(
+                    self.model_runner, forward_batch, kwargs
+                ).validate()
             return list(self._graph_bindings.inputs.values())
         self._graph_bindings = None
         forward_mode = forward_batch.forward_mode
@@ -2351,7 +2341,7 @@ class KunpengGraphRunner:
             if decode_coverage is not None:
                 decode_coverage["captures"] += 1
             logger.info(
-                f"[graph] captured mode={forward_mode}, "
+                f"[graph] captured mode={forward_batch.forward_mode.name}, "
                 f"total_tokens={total_tokens}, batch_size={forward_batch.batch_size}, "
                 f"pp={is_pp_graph}, mtp_topk={has_mtp_topk}"
             )

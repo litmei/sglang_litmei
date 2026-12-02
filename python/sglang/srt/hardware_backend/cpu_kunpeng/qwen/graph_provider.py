@@ -20,7 +20,6 @@ from sglang.srt.graph.torch_capture import (
     AutomaticTorchCapture,
     contiguous_clone,
 )
-from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 
 
 class QwenHybridGraphProvider:
@@ -117,8 +116,7 @@ class QwenHybridGraphProvider:
 
         # Sampling returns int32 IDs; the embedding graph uses int64 for both
         # greedy and sampled decode steps. Normalize before binding inputs.
-        with pp_span("bind.cast"):
-            fb.input_ids = fb.input_ids.to(torch.int64)
+        fb.input_ids = fb.input_ids.to(torch.int64)
         if self.weights is None:
             for module in runner.model.modules():
                 rotary = getattr(module, "rotary_emb", None)
@@ -197,28 +195,27 @@ class QwenHybridGraphProvider:
                     getattr(fb.spec_info, "_kunpeng_verify_lengths", None),
                 )
         fixed, fixed_signature = self._fixed_bindings(runner, fb, linear, seen)
-        with pp_span("bind.contract"):
-            return GraphBindings(
-                inputs,
-                fixed,
-                (
-                    "qwen-hybrid",
-                    fb.capture_hidden_mode,
-                    getattr(fb.spec_info, "draft_token_num", None),
-                    1,
-                    16,
-                    32,
-                    "bf16-native-canonical-ar",
-                    self.decompose_dense,
-                    self.use_static_weights,
-                    self.decompose_clone,
-                    "1",
-                    tuple(aliases),
-                ),
-                static=(self.static_weights,) if self.static_weights else (),
-                input_signature=tuple(input_signature),
-                fixed_signature=fixed_signature,
-            )
+        return GraphBindings(
+            inputs,
+            fixed,
+            (
+                "qwen-hybrid",
+                fb.capture_hidden_mode,
+                getattr(fb.spec_info, "draft_token_num", None),
+                1,
+                16,
+                32,
+                "bf16-native-canonical-ar",
+                self.decompose_dense,
+                self.use_static_weights,
+                self.decompose_clone,
+                "1",
+                tuple(aliases),
+            ),
+            static=(self.static_weights,) if self.static_weights else (),
+            input_signature=tuple(input_signature),
+            fixed_signature=fixed_signature,
+        )
 
     def _fixed_bindings(self, runner, fb, linear, dynamic_storages):
         """Return this graph variant's fixed storages and their signatures.
@@ -617,13 +614,12 @@ class QwenAttachedMTPGraphProvider(QwenHybridGraphProvider):
                 flush=True,
             )
         if fb.forward_mode.is_draft_extend():
-            with pp_span("bind.draft_pad"):
-                if draft_extend_pad_enabled():
-                    pad_draft_extend_batch(fb)
-                else:
-                    from .backend import draft_extend_ragged
+            if draft_extend_pad_enabled():
+                pad_draft_extend_batch(fb)
+            else:
+                from .backend import draft_extend_ragged
 
-                    fb._draft_extend_ragged = draft_extend_ragged(fb)
+                fb._draft_extend_ragged = draft_extend_ragged(fb)
         return super().bind(runner, fb, kwargs)
 
     def unsupported_reason(self, fb, kwargs):

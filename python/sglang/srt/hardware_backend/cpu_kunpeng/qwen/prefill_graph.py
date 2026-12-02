@@ -11,7 +11,6 @@ import os
 import torch
 from sgl_kernel import common_ops
 from sglang.srt.graph import is_capturing, ops, register_op
-from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 from .capabilities import get_capabilities
 
 # The live KV metadata is identical for every layer of one forward, so the
@@ -551,46 +550,43 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache, eager=False):
         fb._kunpeng_prefill_kv_epoch = _prefill_epoch
     if save_kv_cache:
         kv_width = kv_heads * dim
-        with pp_span("attn.prefill_kv_store"):
-            # The KV pool copies rows with the *source* row stride, so the qkv
-            # split views can be stored directly: v in particular is a column
-            # slice of the fused qkv tensor (row stride 4096 for width 1024),
-            # and materialising it as contiguous used to cost one copy per
-            # layer.
-            ops.set_kv_buffer_kunpeng(
-                keys.view(-1, kv_width), fb.out_cache_loc, k.reshape(-1, kv_width),
-                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
-            )
-            ops.set_kv_buffer_kunpeng(
-                values.view(-1, kv_width), fb.out_cache_loc, v.reshape(-1, kv_width),
-                profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
-            )
+        # The KV pool copies rows with the *source* row stride, so the qkv split
+        # views can be stored directly: v in particular is a column slice of the
+        # fused qkv tensor (row stride 4096 for width 1024), and materialising
+        # it as contiguous used to cost one copy per layer.
+        ops.set_kv_buffer_kunpeng(
+            keys.view(-1, kv_width), fb.out_cache_loc, k.reshape(-1, kv_width),
+            profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
+        )
+        ops.set_kv_buffer_kunpeng(
+            values.view(-1, kv_width), fb.out_cache_loc, v.reshape(-1, kv_width),
+            profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
+        )
     query = contiguous(q.reshape(-1, heads, dim))
     output = ops.alloc_buffer(query.numel(), dtype=query.dtype).view(query.shape)
-    with pp_span("attn.prefill_shared"):
-        ops.qwen_prefill_shared(
-            query,
-            keys,
-            values,
-            fb.req_to_token_pool.req_to_token,
-            fb.req_pool_indices,
-            fb.seq_lens,
-            fb.extend_prefix_lens,
-            fb.extend_seq_lens,
-            fb.extend_start_loc,
-            output,
-            qbuf,
-            packed_k,
-            packed_v,
-            outbuf,
-            scratch,
-            float(layer.scaling),
-            True,  # Same live metadata was validated before the two KV stores above.
-            # Shape suffix for the graph profile: the roofline companion derives
-            # KV bytes and attention FLOPs (via the extend_* sums in the meta
-            # record) from these static dims.
-            profile_name=f"qwen_prefill_shared@H{heads}xKV{kv_heads}xD{dim}",
-        )
+    ops.qwen_prefill_shared(
+        query,
+        keys,
+        values,
+        fb.req_to_token_pool.req_to_token,
+        fb.req_pool_indices,
+        fb.seq_lens,
+        fb.extend_prefix_lens,
+        fb.extend_seq_lens,
+        fb.extend_start_loc,
+        output,
+        qbuf,
+        packed_k,
+        packed_v,
+        outbuf,
+        scratch,
+        float(layer.scaling),
+        True,  # Same live metadata was validated before the two KV stores above.
+        # Shape suffix for the graph profile: the roofline companion derives
+        # KV bytes and attention FLOPs (via the extend_* sums in the meta
+        # record) from these static dims.
+        profile_name=f"qwen_prefill_shared@H{heads}xKV{kv_heads}xD{dim}",
+    )
     # The padding tail of `output` is zeroed by the shared kernel itself: it
     # recomputes the live coverage from the replayed metadata, while a slice
     # taken here would freeze the capture batch's boundary into the graph.
