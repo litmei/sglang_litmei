@@ -83,6 +83,61 @@ _graph_profile_records: list = []
 _graph_profile_runners = weakref.WeakSet()
 
 
+def _build_profile_meta(
+    model_runner, forward_batch, forward_mode: str, total_tokens: int, op_names
+) -> dict:
+    """Collect the per-replay meta shared by the sync and async record paths."""
+    meta = {
+        "forward_mode": forward_mode,
+        "count": len(op_names),
+        "total_tokens": total_tokens,
+        "batch_size": forward_batch.batch_size,
+    }
+    # Shape-only ops (rmsnorm / quant / fused norms) carry no suffix in their
+    # profile_name; their traffic follows from the token count and the model
+    # width.
+    try:
+        model_config = model_runner.model_config
+        meta["hidden_size"] = int(model_config.hidden_size)
+        meta["intermediate_size"] = int(
+            getattr(model_config, "intermediate_size", 0) or 0
+        )
+    except Exception:
+        pass
+    # Per-step KV working set for the roofline companion script. Only decode
+    # steps have a meaningful cached sequence.
+    if forward_batch.forward_mode.is_decode():
+        try:
+            seq_lens = forward_batch.seq_lens
+            if seq_lens is not None:
+                meta["seq_len_sum"] = int(seq_lens.sum())
+        except Exception:
+            pass
+    else:
+        # Prefill KV working set per request: the shared prefill attention
+        # packs (prefix + chunk) rows and its causal FLOPs need sum(c*p) and
+        # sum(c*(c+1)/2), which the pairwise sums below preserve without
+        # shipping per-request lists into the record.
+        try:
+            counts = forward_batch.extend_seq_lens
+            prefixes = forward_batch.extend_prefix_lens
+            if counts is not None:
+                counts = counts.long()
+                meta["extend_tokens"] = int(counts.sum())
+                meta["extend_count_sq_sum"] = int((counts * counts).sum())
+                if prefixes is not None:
+                    prefixes = prefixes.long()
+                    meta["extend_prefix_sum"] = int(prefixes.sum())
+                    meta["extend_cp_sum"] = int((counts * prefixes).sum())
+        except Exception:
+            pass
+    try:
+        meta["kv_dtype_bytes"] = model_runner.kv_cache_dtype.itemsize
+    except Exception:
+        meta["kv_dtype_bytes"] = 2
+    return meta
+
+
 class _PendingGraphForward:
     """Pending handle for an async graph run (``graph.submit`` -> ``graph.wait``).
 
@@ -102,9 +157,7 @@ class _PendingGraphForward:
         has_pp_topk: bool,
         has_mtp_topk: bool,
         spec_info,
-        forward_mode: str,
-        total_tokens: int,
-        batch_size: int,
+        profile_meta: Optional[dict],
         t0: float,
         skip_idle_log: bool,
     ):
@@ -114,9 +167,7 @@ class _PendingGraphForward:
         self._has_pp_topk = has_pp_topk
         self._has_mtp_topk = has_mtp_topk
         self._spec_info = spec_info
-        self._forward_mode = forward_mode
-        self._total_tokens = total_tokens
-        self._batch_size = batch_size
+        self._profile_meta = profile_meta
         self._t0 = t0
         self._skip_idle_log = skip_idle_log
         self._waited = False
@@ -151,19 +202,19 @@ class _PendingGraphForward:
             )
 
         # Profile recording (mirrors the sync path in _graph_forward).
-        if _graph_profile_active and not self._skip_idle_log:
+        if self._profile_meta is not None:
             row = self._graph.get_profile_row()
             op_names = self._graph.profile_op_names()
+            from sglang.srt.hardware_backend.cpu_kunpeng.graph_runner.profile_metrics import (
+                op_traffic_list,
+            )
+
             record = (
                 self._runner._graph_profile_path(),
                 row,
                 op_names,
-                {
-                    "forward_mode": self._forward_mode,
-                    "count": len(op_names),
-                    "total_tokens": self._total_tokens,
-                    "batch_size": self._batch_size,
-                },
+                self._profile_meta,
+                op_traffic_list(op_names, self._profile_meta),
             )
             with _graph_profile_lock:
                 # Re-check: the session may have been stopped meanwhile.
@@ -2333,6 +2384,18 @@ class KunpengGraphRunner:
                 prefill_coverage["replays"] += 1
             if decode_coverage is not None:
                 decode_coverage["replays"] += 1
+            # Build the record meta here (same inputs as the sync path) so the
+            # async wait() can emit identical traffic data. Only when a profile
+            # session is active — this reads seq_lens outside the timed region.
+            profile_meta = None
+            if _graph_profile_active and not skip_idle_log:
+                profile_meta = _build_profile_meta(
+                    self.model_runner,
+                    forward_batch,
+                    forward_mode,
+                    total_tokens,
+                    graph.profile_op_names(),
+                )
             graph.submit(inputs)
             return _PendingGraphForward(
                 self,
@@ -2341,9 +2404,7 @@ class KunpengGraphRunner:
                 has_pp_topk,
                 has_mtp_topk,
                 getattr(forward_batch, "spec_info", None),
-                forward_mode,
-                total_tokens,
-                forward_batch.batch_size,
+                profile_meta,
                 t0,
                 skip_idle_log,
             )
@@ -2370,56 +2431,13 @@ class KunpengGraphRunner:
         if _graph_profile_active and not skip_idle_log:
             row = graph.get_profile_row()
             op_names = graph.profile_op_names()
-            meta = {
-                "forward_mode": forward_mode,
-                "count": len(op_names),
-                "total_tokens": total_tokens,
-                "batch_size": forward_batch.batch_size,
-            }
-            # Shape-only ops (rmsnorm / quant / fused norms) carry no suffix in
-            # their profile_name; their traffic follows from the token count
-            # and the model width.
-            try:
-                model_config = self.model_runner.model_config
-                meta["hidden_size"] = int(model_config.hidden_size)
-                meta["intermediate_size"] = int(
-                    getattr(model_config, "intermediate_size", 0) or 0
-                )
-            except Exception:
-                pass
-            # Per-step KV working set for the roofline companion script. Only
-            # decode steps have a meaningful cached sequence; the sum is read
-            # outside the timed region, after graph.run().
-            if forward_batch.forward_mode.is_decode():
-                try:
-                    seq_lens = forward_batch.seq_lens
-                    if seq_lens is not None:
-                        meta["seq_len_sum"] = int(seq_lens.sum())
-                except Exception:
-                    pass
-            else:
-                # Prefill KV working set per request: the shared prefill
-                # attention packs (prefix + chunk) rows and its causal FLOPs
-                # need sum(c*p) and sum(c*(c+1)/2), which the pairwise sums below
-                # preserve without shipping per-request lists into the record.
-                try:
-                    counts = forward_batch.extend_seq_lens
-                    prefixes = forward_batch.extend_prefix_lens
-                    if counts is not None:
-                        counts = counts.long()
-                        tokens = int(counts.sum())
-                        meta["extend_tokens"] = tokens
-                        meta["extend_count_sq_sum"] = int((counts * counts).sum())
-                        if prefixes is not None:
-                            prefixes = prefixes.long()
-                            meta["extend_prefix_sum"] = int(prefixes.sum())
-                            meta["extend_cp_sum"] = int((counts * prefixes).sum())
-                except Exception:
-                    pass
-            try:
-                meta["kv_dtype_bytes"] = self.model_runner.kv_cache_dtype.itemsize
-            except Exception:
-                meta["kv_dtype_bytes"] = 2
+            meta = _build_profile_meta(
+                self.model_runner,
+                forward_batch,
+                forward_mode,
+                total_tokens,
+                op_names,
+            )
             from sglang.srt.hardware_backend.cpu_kunpeng.graph_runner.profile_metrics import (
                 op_traffic_list,
             )

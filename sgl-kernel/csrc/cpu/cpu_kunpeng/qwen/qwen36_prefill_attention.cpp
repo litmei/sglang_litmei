@@ -2,11 +2,8 @@
 // buffers between query tiles through KuTACC's existing kv_is_packed API.
 #include "../utils/utils.h"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <torch/library.h>
 
@@ -15,8 +12,6 @@ static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
                                int64_t count, int64_t length, double scale) {
     const int64_t dim = q.size(2), threads = kutacc::get_thread_num();
     auto [br, bc] = kutacc::get_flash_attention_block();
-    const bool debug_split = std::getenv("SGLANG_KUTACC_FA_DEBUG") != nullptr && count >= 512;
-    const auto debug_a0 = std::chrono::steady_clock::now();
 
     // These scratch views and the two length tensors depend only on the (fixed)
     // workspace and the block shape, but every ATen call costs far more than
@@ -77,7 +72,6 @@ static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
     auto &qsl = scratch.qsl;
     auto &ksl = scratch.ksl;
     std::vector<int64_t> lengths{length}, counts{count};
-    const auto debug_a1 = std::chrono::steady_clock::now();
     kutacc::flash_attention(
         to_kutacc<bfloat16_t, 3>(q), to_kutacc<bfloat16_t, 3>(k), to_kutacc<bfloat16_t, 3>(v),
         to_kutacc<bfloat16_t, 3>(out), to_kutacc<bfloat16_t, 2>(pq),
@@ -86,17 +80,6 @@ static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
         to_kutacc<float, 2>(old_m), to_kutacc<float, 2>(new_m), to_kutacc<float, 2>(old_l),
         to_kutacc<float, 2>(new_l), true, scale, to_kutacc<int, 1>(qsl), to_kutacc<int, 1>(ksl),
         count, lengths, counts, true);
-    if (debug_split) {
-        kutacc::parallel_barrier();
-        const auto debug_a2 = std::chrono::steady_clock::now();
-        const auto alloc_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(debug_a1 - debug_a0).count();
-        const auto kernel_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(debug_a2 - debug_a1).count();
-        std::fprintf(stderr, "[qwen attn] count=%lld alloc_us=%lld kernel_us=%lld\n",
-                     static_cast<long long>(count), static_cast<long long>(alloc_us),
-                     static_cast<long long>(kernel_us));
-    }
 }
 void qwen_prefill_flash_shared(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
                                at::Tensor packed_k, at::Tensor packed_v, at::Tensor workspace,
@@ -186,8 +169,6 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
         k_row[row] = keys + slot * k_stride0 * 2;
         v_row[row] = values + slot * v_stride0 * 2;
     }
-    const bool debug_split = std::getenv("SGLANG_KUTACC_FA_DEBUG") != nullptr && count >= 512;
-    const auto debug_t0 = std::chrono::steady_clock::now();
     kutacc::parallel_for(0, heads * blocks, 1, [&](int64_t begin, int64_t end) {
         for (auto task = begin; task < end; ++task) {
             const auto head = task / blocks, block = task % blocks, first = block * bc;
@@ -238,20 +219,7 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
             }
         }
     });
-    if (debug_split)
-        kutacc::parallel_barrier();
-    const auto debug_t1 = std::chrono::steady_clock::now();
     shared_from_packed(q, k, v, out, packed_k, packed_v, workspace, count, length, scale);
-    if (debug_split) {
-        const auto debug_t2 = std::chrono::steady_clock::now();
-        const auto pack_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(debug_t1 - debug_t0).count();
-        const auto attn_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(debug_t2 - debug_t1).count();
-        std::fprintf(stderr, "[qwen prefill] count=%lld length=%lld pack_us=%lld attn_us=%lld\n",
-                     static_cast<long long>(count), static_cast<long long>(length),
-                     static_cast<long long>(pack_us), static_cast<long long>(attn_us));
-    }
 }
 
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
