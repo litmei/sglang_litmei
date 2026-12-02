@@ -28,6 +28,20 @@ export SGLANG_USE_CPU_920F=1
 export SGLANG_KUNPENG_QWEN=1
 export SGLANG_ENABLE_GRAPH_CAPTURE=1
 export SGLANG_ENABLE_HBW_POOL=1
+# Kunpeng async overlap: submit the decode graph to a kupl worker (no GIL)
+# so forward overlaps with scheduling. Measured on Qwen3-0.6B tp1dp16
+# dense decode: overlap works (C>B) but net gain ≈ 0 (C≈A) — the hidden
+# prep time equals the submit/wait machinery overhead, because this
+# workload's main-thread share is only a few ms of a ~10ms decode step.
+# Keep OFF by default; enable for experiments (bigger batches / heavier
+# scheduling / MoE comm in the loop have a higher ceiling).
+# A/B modes: SGLANG_KUNPENG_OVERLAP_SYNC=1 keeps this loop but waits right
+# after submit (diagnostic only — strictly slower than both).
+export SGLANG_KUNPENG_OVERLAP=${SGLANG_KUNPENG_OVERLAP:-0}
+# Verify the overlap with the per-stage timeline tracer (worker forward vs
+# main-thread recv/scheduling/prep); dumps every N iterations to the log.
+# Keep OFF for performance runs: the dump itself costs I/O every N iters.
+export SGLANG_ENABLE_OVERLAP_TRACE=${SGLANG_ENABLE_OVERLAP_TRACE:-0}
 export SGLANG_KUNPENG_EXTEND_POWER_2_PADDING=1
 export SGLANG_KUNPENG_TORCH_NUM_THREADS=$THREADS
 # A shared KuPL window only exists for the TP16 Kunpeng communicator, so ask for
