@@ -2,8 +2,11 @@
 // buffers between query tiles through KuTACC's existing kv_is_packed API.
 #include "../utils/utils.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <torch/library.h>
 
@@ -121,6 +124,8 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     const auto *values = static_cast<const uint8_t *>(v.data_ptr());
     auto *pk = static_cast<uint8_t *>(packed_k.data_ptr());
     auto *pv = static_cast<uint8_t *>(packed_v.data_ptr());
+    const bool debug_split = std::getenv("SGLANG_KUTACC_FA_DEBUG") != nullptr && count >= 512;
+    const auto debug_t0 = std::chrono::steady_clock::now();
     kutacc::parallel_for(0, heads * blocks, 1, [&](int64_t begin, int64_t end) {
         for (auto task = begin; task < end; ++task) {
             const auto head = task / blocks, block = task % blocks, first = block * bc;
@@ -168,7 +173,18 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
             }
         }
     });
+    const auto debug_t1 = std::chrono::steady_clock::now();
     shared_from_packed(q, k, v, out, packed_k, packed_v, workspace, count, length, scale);
+    if (debug_split) {
+        const auto debug_t2 = std::chrono::steady_clock::now();
+        const auto pack_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(debug_t1 - debug_t0).count();
+        const auto attn_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(debug_t2 - debug_t1).count();
+        std::fprintf(stderr, "[qwen prefill] count=%lld length=%lld pack_us=%lld attn_us=%lld\n",
+                     static_cast<long long>(count), static_cast<long long>(length),
+                     static_cast<long long>(pack_us), static_cast<long long>(attn_us));
+    }
 }
 
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {

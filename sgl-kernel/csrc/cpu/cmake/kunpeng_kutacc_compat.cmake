@@ -75,6 +75,16 @@ if(SGLANG_KUNPENG_ALLOW_MISSING_OPTIONAL_KUTACC_APIS)
         "std::vector<bfloat16_t*> send, recv;
          kutacc::moe_combine_init(nullptr,0,0,0,0,0,std::move(send),0,
                                  std::move(recv),nullptr,0);")
+    kunpeng_optional_kutacc_api(SGLANG_KUTACC_HAS_BF16_SMALL_OUTPUT
+        cpu_kunpeng/matmul/bf16_small_output.cpp
+        "kutacc::bf16_small_output_gemm(1, 6, 5120,
+            static_cast<const bfloat16_t*>(nullptr), static_cast<const bfloat16_t*>(nullptr),
+            static_cast<bfloat16_t*>(nullptr));")
+    kunpeng_optional_kutacc_api(SGLANG_KUTACC_HAS_BF16_SMALL_OUTPUT_WORKSPACE
+        cpu_kunpeng/matmul/bf16_small_output.cpp
+        "kutacc::bf16_small_output_gemm(1, 6, 5120,
+            static_cast<const bfloat16_t*>(nullptr), static_cast<const bfloat16_t*>(nullptr),
+            static_cast<bfloat16_t*>(nullptr), static_cast<bfloat16_t*>(nullptr), 0);")
     set(CMAKE_REQUIRED_INCLUDES "${_saved_required_includes}")
     if(_saved_try_compile_target_type)
         set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_saved_try_compile_target_type}")
