@@ -552,12 +552,17 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache, eager=False):
     if save_kv_cache:
         kv_width = kv_heads * dim
         with pp_span("attn.prefill_kv_store"):
+            # The KV pool copies rows with the *source* row stride, so the qkv
+            # split views can be stored directly: v in particular is a column
+            # slice of the fused qkv tensor (row stride 4096 for width 1024),
+            # and materialising it as contiguous used to cost one copy per
+            # layer.
             ops.set_kv_buffer_kunpeng(
-                keys.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
+                keys.view(-1, kv_width), fb.out_cache_loc, k.reshape(-1, kv_width),
                 profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_k@R{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
             ops.set_kv_buffer_kunpeng(
-                values.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
+                values.view(-1, kv_width), fb.out_cache_loc, v.reshape(-1, kv_width),
                 profile_name=f"set_kv_buffer_kunpeng@main_kv_ddr_v@R{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
             )
     query = contiguous(q.reshape(-1, heads, dim))
