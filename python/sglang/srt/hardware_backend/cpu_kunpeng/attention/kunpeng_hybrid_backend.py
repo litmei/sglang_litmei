@@ -397,7 +397,16 @@ class KunpengHybridBackend(HybridLinearAttnBackend):
         self.workspace = prefill_graph.resources()
         from sglang.srt.hardware_backend.cpu_kunpeng.bf16_lm_head import prepare
         if runner.pp_group.is_last_rank:
-            prepare(runner.model.lm_head, runner.kunpeng_runner.weight_hbw_pool)
+            head = runner.model.lm_head
+            pool = getattr(runner.kunpeng_runner, "weight_hbw_pool", None)
+            if pool is None:
+                logger.info(
+                    "Kunpeng hybrid: no HBW weight pool; keeping the "
+                    "logical-weight LM head mm"
+                )
+                head._cpu_lm_head_apply = _logical_lm_head_mm
+            else:
+                prepare(head, pool)
         for module in runner.model.modules():
             conv = getattr(module, 'conv1d', None)
             attention = getattr(module, 'attn', None)
