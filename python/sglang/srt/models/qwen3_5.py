@@ -612,6 +612,9 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
             )
+            if _use_kunpeng_qwen:
+                declare_projection(self.mlp.gate_up_proj, "mlp.gate_up")
+                declare_projection(self.mlp.down_proj, "mlp.down")
             is_layer_sparse = False
             is_previous_layer_sparse = False
             is_next_layer_sparse = False
@@ -806,6 +809,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
             )
+            if _use_kunpeng_qwen:
+                declare_projection(self.mlp.gate_up_proj, "mlp.gate_up")
+                declare_projection(self.mlp.down_proj, "mlp.down")
             is_layer_sparse = False
             is_previous_layer_sparse = False
             is_next_layer_sparse = False

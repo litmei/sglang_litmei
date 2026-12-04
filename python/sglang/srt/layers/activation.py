@@ -90,6 +90,13 @@ class SiluAndMul(MultiPlatformOp):
         return out
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_cpu_920f:
+            from sglang.srt.graph import is_capturing, ops
+
+            if is_capturing():
+                d = x.shape[-1] // 2
+                activated = ops.tensor_unary(x[..., :d], 5)
+                return ops.tensor_binary(activated, x[..., d:], 1)
         if _is_cpu_amx_available:
             out = torch.ops.sgl_kernel.silu_and_mul_cpu(x)
             return out
