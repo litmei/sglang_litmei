@@ -516,9 +516,10 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
     from .backend import contiguous
     # Mamba state tracking is handled by the GDN layers; it does not constrain
     # the full-attention prefill kernel, which is the only eager implementation
-    # for the explicit Qwen backend.
+    # for the explicit Qwen backend. A disabled prefill graph likewise only
+    # disables capture; the registered native op remains the eager execution path.
     reason = unsupported_reason(fb)
-    assert reason is None or reason == "mamba_state_tracking", reason
+    assert reason in (None, "mamba_state_tracking", "prefill_graph_disabled"), reason
     register()
     heads, dim = layer.tp_q_head_num, layer.qk_head_dim
     kv_heads = layer.tp_k_head_num
