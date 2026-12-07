@@ -498,6 +498,10 @@ class KunpengGraphRunner:
         for name, param in self.model_runner.model.named_parameters():
             if "embed_tokens" in name:
                 continue
+            if name.startswith("lm_head") and (
+                os.environ.get("SGLANG_KUNPENG_HBW_RESIDENT_LM_HEAD", "0") != "1"
+            ):
+                continue
             if "mlp.experts" in name:
                 if _is_kunpeng_swap_expert or not _hbw_resident_expert:
                     continue
