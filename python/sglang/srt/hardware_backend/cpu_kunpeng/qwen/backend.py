@@ -531,17 +531,29 @@ def _tilelang_gqa_rows(query, kb, vb, table, requests, lengths, scale):
         return None
     if not tlg.supported(query, kb, vb, table, requests, lengths, scale):
         return None
+    # Static kernel choice: split the token axis only when the row count cannot
+    # keep every core busy on its own.
+    split = tlg.split_for(rows, int(kb.shape[1]), int(table.shape[1]))
     try:
         # Compiling must not leak its own torch calls into the captured graph.
         with torch._C._DisableTorchDispatch():
-            tlg.prepare(query, kb, vb, table, requests, lengths, scale)
+            tlg.prepare(query, kb, vb, table, requests, lengths, scale,
+                        split=split)
     except Exception as exc:
         # Keep serving: this row count degrades to the C++ kernel below.
         tlg.mark_failed(rows, exc, query, kb, vb, table, requests, lengths)
         return None
-    return ops.qwen_gqa_rows_tilelang(
-        query, kb, vb, table, requests, lengths, scale
+    op = (
+        ops.qwen_gqa_rows_tilelang_split
+        if split > 1
+        else ops.qwen_gqa_rows_tilelang
     )
+    output = op(query, kb, vb, table, requests, lengths, scale)
+    # The split op declares its barrier counter and merge workspace as graph
+    # outputs, so a capture returns (output, counter, workspace).
+    if isinstance(output, tuple):
+        output = output[0]
+    return output
 
 
 def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
